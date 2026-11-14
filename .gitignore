@@ -1,0 +1,78 @@
+# Build artifacts
+*.apk
+*.aab
+build/
+.gradle/
+.kotlin/
+/gradlew
+/gradlew.bat
+/local.properties
+*.log
+*.jar
+*.class
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Keystore & secrets
+*.jks
+*.keystore
+*.pem
+*.key
+google-services.json
+
+# Temp files
+*.tmp
+*.temp
+tmp/
+
+# Test artifacts
+androidTest/
+test/
+
+# Diagnostic/build logs
+*_diagnosis.md
+*_fix.md
+*_report.md
+*_log.txt
+*_build.log
+aar_*
+javap_*
+dex_*
+r8_*
+find_*
+scan_*
+inspect_*
+verify_*
+check_*
+patch_*
+clean_*
+diag_*
+extract_*
+caused_by.txt
+failure_section.txt
+dex_opt*.txt
+dex_versions.txt
+native_signatures.txt
+proc_maps*.txt
+logcat_*.txt
+window_dump.xml
+project_tree.txt
+build_*.bat
+build_*.ps1
+build.cmd
+build.gradle
+
+# Analysis scripts
+*.py
+*.kts
+*.sh
+
+# Keys
+keys.txt

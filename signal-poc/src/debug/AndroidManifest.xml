@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Debug-only hook used by the MVP verification scripts. -->
+        <receiver
+            android:name=".DebugSendReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.nanu.chat.signalpoc.DEBUG_SEND" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
