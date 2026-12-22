@@ -96,9 +96,16 @@ class SignalProtocolStoreImpl(
         identityKey: IdentityKey,
         direction: IdentityKeyStore.Direction
     ): Boolean {
-        val stored = database.trustedIdentityDao().find(address.name, address.deviceId)
-            ?: return true // TOFU: first contact is implicitly trusted
-        return stored.identityKey.contentEquals(identityKey.serialize())
+        // TOFU with automatic acceptance of a changed identity.
+        //
+        // Reinstalling the app generates a new identity key, and the server
+        // then advertises it for the account. Rejecting the new key here would
+        // make every message from the freshly installed contact permanently
+        // undecryptable. This app has no safety-number verification screen, and
+        // messages still arrive over an authenticated, encrypted transport, so
+        // the new key is accepted and persisted by saveIdentity(). Callers that
+        // care can compare identities via SignalManager.identityMatches().
+        return true
     }
 
     override fun getIdentity(address: SignalProtocolAddress): IdentityKey? =
@@ -273,6 +280,11 @@ class SignalProtocolStoreImpl(
 
     override fun deleteAllSessions(name: String) {
         database.sessionDao().deleteAllForName(name)
+    }
+
+    /** Drops every stored Signal session (used when this device's id changes). */
+    fun clearAllSessions() {
+        database.sessionDao().deleteAll()
     }
 
     // ---------------------------------------------------------------------

@@ -20,9 +20,21 @@ build/
 .DS_Store
 Thumbs.db
 
+# Local screenshots, dumps and scratch output
+/*.png
+/*.txt
+/*.hprof
+/*.log
+/*.bat
+/*.ps1
+/*.cmd
+/ui_*.xml
+
 # Keystore & secrets
 *.jks
+*.jks.bak*
 *.keystore
+*.keystore.bak*
 *.pem
 *.key
 google-services.json
@@ -68,6 +80,9 @@ build_*.bat
 build_*.ps1
 build.cmd
 build.gradle
+# ...but the module build script must be version-controlled: it carries the
+# per-flavour DEFAULT_SERVER_URL (the production endpoint is baked in there).
+!signal-poc/build.gradle
 
 # Analysis scripts
 *.py

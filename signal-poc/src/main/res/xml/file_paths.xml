@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Camera captures are staged here before upload, then deleted. -->
+    <cache-path
+        name="camera"
+        path="camera/" />
+    <!-- Decrypted attachments (photos/voice notes) live in files/attachments;
+         the media viewer shares them as content:// URIs. -->
+    <files-path
+        name="attachments"
+        path="attachments/" />
+</paths>

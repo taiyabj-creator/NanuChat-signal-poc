@@ -81,6 +81,15 @@
 -keep class com.nanu.chat.signalpoc.crypto.SignalManager { *; }
 -keep class com.nanu.chat.signalpoc.store.KeystorePassphraseProvider { *; }
 
+# Encrypted backup: WorkManager instantiates DailyBackupWorker by its serialized
+# class name, so the class and its (Context, WorkerParameters) constructor must
+# survive R8.
+-keep class com.nanu.chat.signalpoc.backup.** { *; }
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class androidx.work.** { *; }
+
 # Keep all ViewModels and their factories (instantiated via reflection by Hilt/Koin/manual)
 -keep class com.nanu.chat.signalpoc.ui.vm.** { *; }
 -keep class com.nanu.chat.signalpoc.AppViewModelFactory { *; }

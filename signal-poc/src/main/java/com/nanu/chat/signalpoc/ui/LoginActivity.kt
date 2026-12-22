@@ -12,6 +12,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import com.nanu.chat.signalpoc.BuildConfig
 import com.nanu.chat.signalpoc.NanuChatApp
 import java.util.concurrent.Executors
 
@@ -30,6 +31,9 @@ class LoginActivity : AppCompatActivity() {
     private lateinit var statusView: TextView
 
     private val container by lazy { (application as NanuChatApp).container }
+
+    // Production ships with a fixed server; never render the backend address.
+    private val isProdFlavor = BuildConfig.FLAVOR == "prod"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,7 +63,11 @@ class LoginActivity : AppCompatActivity() {
         val password = passwordField.text.toString()
 
         if (server.isEmpty() || username.isEmpty() || password.isEmpty()) {
-            statusView.text = "Enter server, username and password."
+            statusView.text = if (isProdFlavor) {
+                "Enter username and password."
+            } else {
+                "Enter server, username and password."
+            }
             return
         }
 
@@ -73,6 +81,9 @@ class LoginActivity : AppCompatActivity() {
 
                 val me = container.api.login(username, password, deviceId())
                 container.saveSession(me.id, me.username)
+                if (container.api.consumeSignalDeviceIdChange()) {
+                    container.signal.resetAllSessions()
+                }
 
                 statusView.post { statusView.text = "Preparing end-to-end encryption…" }
                 container.signal.ensureRegistered(container.api)
@@ -123,7 +134,7 @@ class LoginActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setSingleLine(true)
         }
-        root.addView(serverField, fieldParams())
+        if (!isProdFlavor) root.addView(serverField, fieldParams())
 
         usernameField = EditText(this).apply {
             hint = "Username"
@@ -145,7 +156,11 @@ class LoginActivity : AppCompatActivity() {
         root.addView(signInButton, fieldParams())
 
         statusView = TextView(this).apply {
-            text = "Server defaults to the local test instance."
+            text = if (isProdFlavor) {
+                "Sign in to continue."
+            } else {
+                "Server defaults to the local test instance."
+            }
             textSize = 13f
             setPadding(0, dp(16), 0, 0)
         }

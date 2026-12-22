@@ -54,14 +54,43 @@ class LoginViewModel(private val container: AppContainer) : ViewModel() {
                 }
                 container.saveSession(me.id, me.username)
 
+                if (container.api.consumeSignalDeviceIdChange()) {
+                    withContext(Dispatchers.IO) { container.signal.resetAllSessions() }
+                }
+
+                // Cache the backup key derived from the account password so the
+                // daily worker can encrypt without prompting. PBKDF2 is
+                // deliberately slow, so keep it on the IO dispatcher.
+                withContext(Dispatchers.IO) {
+                    container.backup.cacheKeyFromPassword(password)
+                }
+
                 _state.value = LoginUiState.Working("Preparing end-to-end encryption…")
                 withContext(Dispatchers.IO) {
                     container.signal.ensureRegistered(container.api)
                 }
+                // onActivityStarted() fires when the single-activity host first
+                // shows the login screen, before any token exists; reset the
+                // repository so the Conversations screen reconnects the socket
+                // with the freshly issued credentials.
+                container.chatRepository.stop()
+
+                // FCM's onNewToken ran before sign-in and was deferred because
+                // no session existed yet; register the push token now so the
+                // account is reachable immediately instead of on next launch.
+                withContext(Dispatchers.IO) {
+                    container.syncDeviceToken()
+                }
 
                 _state.value = LoginUiState.Success
             } catch (e: Exception) {
-                _state.value = LoginUiState.Error(e.message ?: e.javaClass.simpleName)
+                val code = (e as? com.nanu.chat.signalpoc.net.ApiException)?.code
+                val message = if (code == "DEVICE_LIMIT_REACHED") {
+                    "You can use NanuChat on up to 3 devices. Log out on another device to add this one."
+                } else {
+                    e.message ?: e.javaClass.simpleName
+                }
+                _state.value = LoginUiState.Error(message)
             }
         }
     }

@@ -126,6 +126,9 @@ interface SessionDao {
 
     @Query("DELETE FROM sessions_local WHERE name = :name")
     fun deleteAllForName(name: String)
+
+    @Query("DELETE FROM sessions_local")
+    fun deleteAll()
 }
 
 @Dao

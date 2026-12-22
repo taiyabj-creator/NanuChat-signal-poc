@@ -4,7 +4,37 @@
     package="com.nanu.chat.signalpoc">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Voice notes: microphone capture only; audio never leaves the device
+         unencrypted. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Legacy gallery writes (Pictures/NanuChat). API 29+ uses MediaStore. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <!-- Sticker import: read WhatsApp's on-device sticker folder once, then the
+         stickers live in app-private storage. On Android 11+ the in-app file
+         picker is used instead, so no broad storage permission is requested. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <!-- In-app camera (CameraX) + its gallery filmstrip. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <!-- Attach sheet: share the current location and a contact card. Both are
+         encoded into the normal encrypted message body; nothing is uploaded. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <!-- Chat lock: fingerprint/face unlock with the device PIN as fallback. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission
+        android:name="android.permission.USE_FINGERPRINT"
+        android:maxSdkVersion="28" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application
         android:name=".NanuChatApp"
@@ -13,6 +43,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:usesCleartextTraffic="true"
+        android:requestLegacyExternalStorage="true"
         android:theme="@style/Theme.NanuChat"
         tools:targetApi="28">
 
@@ -37,7 +68,58 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Handle shared text/links from other apps (e.g., Facebook, Instagram) -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
+
+        <!-- Full-screen in-app camera. -->
+        <activity
+            android:name=".ui.screen.CameraActivity"
+            android:exported="false"
+            android:theme="@style/Theme.NanuChat.Camera"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Separate-process bridge used to relaunch the app after a staged
+             backup restore (the main process exits first). -->
+        <activity
+            android:name=".ui.util.RestartBridgeActivity"
+            android:exported="false"
+            android:process=":restart"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Camera capture target: the camera app writes into our cache and we
+             hand it a content:// URI instead of a file path. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- Inline reply from rich notifications. Exported so FCM can deliver the
+             broadcast when the user taps the reply action. -->
+        <receiver
+            android:name=".fcm.NotificationReplyReceiver"
+            android:exported="true"
+            android:enabled="true">
+            <intent-filter>
+                <action android:name="com.nanu.chat.signalpoc.NOTIFICATION_REPLY" />
+            </intent-filter>
+        </receiver>
 
         <!-- Rollback path: the previous activity-based screens. -->
         <activity

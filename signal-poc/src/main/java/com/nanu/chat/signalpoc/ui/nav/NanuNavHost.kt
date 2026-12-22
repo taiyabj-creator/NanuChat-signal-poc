@@ -13,19 +13,24 @@ import com.nanu.chat.signalpoc.AppContainer
 import com.nanu.chat.signalpoc.ui.screen.ChatScreen
 import com.nanu.chat.signalpoc.ui.screen.ConversationsScreen
 import com.nanu.chat.signalpoc.ui.screen.LoginScreen
+import com.nanu.chat.signalpoc.ui.screen.SettingsScreen
 import com.nanu.chat.signalpoc.ui.vm.AppViewModelFactory
 import com.nanu.chat.signalpoc.ui.vm.ChatViewModel
 import com.nanu.chat.signalpoc.ui.vm.ChatViewModelFactory
 import com.nanu.chat.signalpoc.ui.vm.ConversationsViewModel
 import com.nanu.chat.signalpoc.ui.vm.LoginViewModel
+import com.nanu.chat.signalpoc.ui.vm.SettingsViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 object Routes {
     const val LOGIN = "login"
     const val CONVERSATIONS = "conversations"
-    const val CHAT_PATTERN = "chat/{peerId}?name={name}"
+    const val SETTINGS = "settings"
+    const val CHAT_PATTERN = "chat/{peerId}?name={name}&draft={draft}"
 
-    fun chat(peerId: Long, name: String): String =
-        "chat/$peerId?name=${Uri.encode(name)}"
+    fun chat(peerId: Long, name: String, draft: String = ""): String =
+        "chat/$peerId?name=${Uri.encode(name)}&draft=${Uri.encode(draft)}"
 }
 
 /** Three-screen graph: sign-in → conversations → one-to-one chat. */
@@ -33,7 +38,9 @@ object Routes {
 fun NanuNavHost(
     container: AppContainer,
     openPeerId: Long? = null,
-    onPeerOpened: () -> Unit = {}
+    onPeerOpened: () -> Unit = {},
+    shareText: String? = null,
+    onShareHandled: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val startDestination = if (container.hasSession()) Routes.CONVERSATIONS else Routes.LOGIN
@@ -50,6 +57,32 @@ fun NanuNavHost(
             }
         }
         onPeerOpened()
+    }
+
+    // Share sheet / link handling: land in the most recent chat with the shared
+    // text already typed in the composer, which is the shortest path to what
+    // WhatsApp does after its contact picker. If there is no history yet, just
+    // open the conversation list — never silently drop the shared text.
+    LaunchedEffect(shareText) {
+        val text = shareText ?: return@LaunchedEffect
+        if (!container.hasSession()) {
+            onShareHandled()
+            return@LaunchedEffect
+        }
+        val peerId: Long? = withContext(Dispatchers.IO) {
+            runCatching {
+                container.chatDb.messageDao().all()
+                    .lastOrNull { !it.deletedLocally && !it.deletedForEveryone }
+                    ?.peerId
+            }.getOrNull()
+        }
+        if (peerId != null) {
+            navController.navigate(Routes.chat(peerId, container.peerName(peerId) ?: "", text)) {
+                popUpTo(Routes.CONVERSATIONS)
+                launchSingleTop = true
+            }
+        }
+        onShareHandled()
     }
 
     NavHost(
@@ -77,6 +110,31 @@ fun NanuNavHost(
                 onOpenChat = { peerId, name ->
                     navController.navigate(Routes.chat(peerId, name))
                 },
+                onOpenSettings = {
+                    navController.navigate(Routes.SETTINGS) { launchSingleTop = true }
+                },
+                onSignedOut = {
+                    navController.navigate(Routes.LOGIN) {
+                        popUpTo(navController.graph.id) { inclusive = true }
+                        launchSingleTop = true
+                    }
+                }
+            )
+        }
+
+        composable(Routes.SETTINGS) {
+            val viewModel: SettingsViewModel =
+                viewModel(factory = AppViewModelFactory(container))
+            SettingsScreen(
+                viewModel = viewModel,
+                avatars = container.avatars,
+                onOpenChats = {
+                    // Chat stays at the bottom of the back stack, so pop back
+                    // instead of stacking a second copy of the list.
+                    if (!navController.popBackStack(Routes.CONVERSATIONS, false)) {
+                        navController.navigate(Routes.CONVERSATIONS) { launchSingleTop = true }
+                    }
+                },
                 onSignedOut = {
                     navController.navigate(Routes.LOGIN) {
                         popUpTo(navController.graph.id) { inclusive = true }
@@ -93,17 +151,23 @@ fun NanuNavHost(
                 navArgument("name") {
                     type = NavType.StringType
                     defaultValue = ""
+                },
+                navArgument("draft") {
+                    type = NavType.StringType
+                    defaultValue = ""
                 }
             )
         ) { entry ->
             val peerId = entry.arguments?.getLong("peerId") ?: 0L
             val name = entry.arguments?.getString("name").orEmpty()
+            val draft = entry.arguments?.getString("draft").orEmpty()
             val viewModel: ChatViewModel = viewModel(
                 factory = ChatViewModelFactory(container, peerId, name)
             )
             ChatScreen(
                 viewModel = viewModel,
-                onBack = { navController.popBackStack() }
+                onBack = { navController.popBackStack() },
+                initialDraft = draft
             )
         }
     }

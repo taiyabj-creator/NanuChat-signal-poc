@@ -215,7 +215,13 @@ class ChatActivity : AppCompatActivity() {
         executor.execute {
             try {
                 val ciphertext = container.signal.encrypt(peerId, text, container.api)
-                val sent = container.api.sendMessage(peerId, android.util.Base64.encodeToString(ciphertext, android.util.Base64.NO_WRAP), clientMsgId)
+                val sent = container.api.sendMessage(
+                    recipientId = peerId,
+                    ciphertextB64 = android.util.Base64.encodeToString(ciphertext, android.util.Base64.NO_WRAP),
+                    clientMessageId = clientMsgId,
+                    messageType = "text",
+                    mediaKind = "text"
+                )
                 // Find the local row we just inserted (by clientId) and mark it sent
                 val dao = container.chatDb.messageDao()
                 val row = dao.findByClientId(clientMsgId)

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -19,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -29,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nanu.chat.signalpoc.ui.theme.Mint
 import com.nanu.chat.signalpoc.ui.theme.MistMuted
+import com.nanu.chat.signalpoc.ui.theme.WaPillBackground
+import com.nanu.chat.signalpoc.ui.theme.WaPillText
 import kotlin.math.abs
 
 private val avatarGradients = listOf(
@@ -150,19 +154,19 @@ fun EmptyState(
     }
 }
 
-/** Centred day separator inside the message list. */
+/** Centred day separator inside the message list (WhatsApp's dark pill). */
 @Composable
 fun DayChip(label: String, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 12.dp, vertical = 5.dp)
+            .clip(RoundedCornerShape(7.dp))
+            .background(WaPillBackground)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = MistMuted
+            color = WaPillText
         )
     }
 }

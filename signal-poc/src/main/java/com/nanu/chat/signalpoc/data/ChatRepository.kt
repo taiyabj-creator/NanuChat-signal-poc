@@ -3,6 +3,8 @@ package com.nanu.chat.signalpoc.data
 import android.util.Log
 import com.nanu.chat.signalpoc.AppContainer
 import com.nanu.chat.signalpoc.net.B64
+import com.nanu.chat.signalpoc.net.HistoryEnvelope
+import com.nanu.chat.signalpoc.net.OutgoingEnvelope
 import com.nanu.chat.signalpoc.net.Peer
 import com.nanu.chat.signalpoc.net.WsClient
 import kotlinx.coroutines.CoroutineScope
@@ -17,11 +19,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 /**
@@ -36,15 +41,36 @@ class ChatRepository(private val container: AppContainer) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val syncMutex = Mutex()
+    private val backfillMutex = Mutex()
 
     private val api get() = container.api
     private val dao get() = container.chatDb.messageDao()
     private val signal get() = container.signal
 
-    private val _peers = MutableStateFlow<List<Peer>>(emptyList())
+    init {
+        // One-time scrub: older builds copied view-once photos into the public
+        // gallery folder, which defeats "view once" entirely. New downloads are
+        // never written there (see loadAttachment).
+        scope.launch {
+            runCatching {
+                val prefs = container.prefs
+                if (prefs.getBoolean("view_once_gallery_purged", false)) return@launch
+                val ids = dao.viewOnceAttachmentIds()
+                ReceivedMedia.purgeViewOnce(container.context, ids)
+                prefs.edit().putBoolean("view_once_gallery_purged", true).apply()
+            }.onFailure { Log.w(TAG, "view-once gallery purge failed", it) }
+        }
+    }
+
+    // Seed the peer list from the last successful refresh so the conversation
+    // list renders immediately on a cold offline start instead of sitting on
+    // the spinner. A network refresh overwrites this as soon as it lands.
+    private val _peers = MutableStateFlow(
+        if (container.hasSession()) container.cachedPeers() else emptyList()
+    )
     val peers: StateFlow<List<Peer>> = _peers.asStateFlow()
 
-    private val _peersLoaded = MutableStateFlow(false)
+    private val _peersLoaded = MutableStateFlow(_peers.value.isNotEmpty())
     val peersLoaded: StateFlow<Boolean> = _peersLoaded.asStateFlow()
 
     private val _connected = MutableStateFlow(false)
@@ -58,13 +84,33 @@ class ChatRepository(private val container: AppContainer) {
         emitAll(container.chatDb.messageDao().observeAllFlow())
     }.flowOn(Dispatchers.IO)
 
-    // Typing indicator state
-    private val _peerTyping = MutableStateFlow<Boolean>(false)
-    val peerTyping: StateFlow<Boolean> = _peerTyping.asStateFlow()
+    /**
+     * One peer's history, skipping rows hidden on this device ("clear chat").
+     * The tombstones stay in the table so sync cannot resurrect them.
+     */
+    fun observeVisibleForPeer(peerId: Long): Flow<List<ChatMessageEntity>> = flow {
+        emitAll(container.chatDb.messageDao().observeVisibleForPeer(peerId))
+    }.flowOn(Dispatchers.IO)
 
-    // Presence state for the peer (updated from user_status frames)
-    private val _peerPresence = MutableStateFlow<Peer?>(null)
-    val peerPresence: StateFlow<Peer?> = _peerPresence.asStateFlow()
+    // Typing indicator state, keyed by the user who is typing. With more than
+    // two accounts on a server a frame can describe anyone, so the chat screen
+    // must only react when the sender is its own peer.
+    private val _typingPeer = MutableStateFlow<Long?>(null)
+    val typingPeer: StateFlow<Long?> = _typingPeer.asStateFlow()
+
+    // Presence keyed by the user it describes. Keeping the map instead of a
+    // single "peer" slot stops one account's online frame from painting another
+    // account's header.
+    private val _presenceByUser = MutableStateFlow<Map<Long, Peer>>(emptyMap())
+    val presenceByUser: StateFlow<Map<Long, Peer>> = _presenceByUser.asStateFlow()
+
+    /**
+     * When the last live status frame for each user arrived (epoch seconds).
+     * A REST peer snapshot is only allowed to overwrite a user whose entry is
+     * older than the snapshot, so a fresh frame always wins and a stale
+     * "online" cannot survive a missed offline frame.
+     */
+    private val presenceFrameAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
 
     private var typingExpiryJob: Job? = null
 
@@ -79,6 +125,9 @@ class ChatRepository(private val container: AppContainer) {
 
     private var hasConnectedOnce = false
 
+    /** Last time each peer's identity was checked against the server. */
+    private val identityCheckedAt = mutableMapOf<Long, Long>()
+
     // ---------------------------------------------------------------------
     // Lifecycle
     // ---------------------------------------------------------------------
@@ -88,30 +137,107 @@ class ChatRepository(private val container: AppContainer) {
         if (started) return
         started = true
         connectSocket()
-        scope.launch {
-            refreshPeers()
-            // Repair delivery status first (cheap), then pull new messages and
-            // finally reconcile delete-for-everyone tombstones.
-            syncDeliveryStatus()
-            sync()
-        }
+        launchCatchUp()
     }
 
     fun stop() {
         started = false
         hasConnectedOnce = false
+        // Never leave a conversation announcing "typing" once the socket is
+        // gone; the peer's indicator would otherwise resume on reconnect.
+        stopAllTyping()
         ws?.stop()
         ws = null
         _connected.value = false
+        clearTransientPeerState()
     }
 
-    /** Manual pull-to-refresh equivalent (app bar action, resume, retry). */
+    /**
+     * Manual pull-to-refresh equivalent (app bar action, resume, retry).
+     *
+     * Coalesced with the cold-start catch-up: opening a chat fires both
+     * [start] (from the ViewModel init) and [refresh] (from the first resume),
+     * and running the same round trips twice made a message that arrived while
+     * the process was dead appear late. A refresh requested while a catch-up
+     * is already in flight is a no-op — that catch-up is about to store the
+     * same data anyway.
+     */
     fun refresh() {
+        launchCatchUp()
+    }
+
+    @Volatile
+    private var catchUpRunning = false
+
+    @Volatile
+    private var lastCatchUpFinishedAt = 0L
+
+    /**
+     * Starts the catch-up as early as the process does, before any screen has
+     * composed. On a cold start from a notification this overlaps the network
+     * round trip with UI startup, so the conversation is already populated.
+     */
+    fun prewarm() {
+        launchCatchUp()
+    }
+
+    /**
+     * Single catch-up pipeline shared by start and refresh.
+     *
+     * The message pull runs first and on its own, because it is the only step
+     * that makes a just-received message visible. Peer names/presence and the
+     * delivery-status sweep follow or run alongside, so a slow identity probe
+     * can no longer delay the conversation content.
+     */
+    private fun launchCatchUp() {
+        if (catchUpRunning) return
+        // A cold start fires prewarm (process), start (ViewModel) and refresh
+        // (first resume) back to back. Coalesce that burst into a single
+        // pipeline instead of repeating the same round trips three times.
+        if (System.currentTimeMillis() - lastCatchUpFinishedAt < COLD_START_WINDOW_MS) return
+        catchUpRunning = true
         scope.launch {
-            refreshPeers()
-            syncDeliveryStatus()
-            sync()
+            try {
+                // Names, presence and session reconciliation are independent of
+                // the message fetch; run them concurrently with it.
+                launch { refreshPeers() }
+                // Refresh this installation's device model for Linked devices.
+                launch {
+                    runCatching { withContext(Dispatchers.IO) { api.updateDeviceName() } }
+                }
+                // Ask linked devices to backfill history for this installation
+                // and backfill any newly linked sibling from our local cache.
+                launch { requestHistorySyncAndBackfill() }
+                // New messages first: usually one small page from the local
+                // high-water mark, which is all a cold start needs.
+                sync()
+                // Then repair delivery/read state that changed while offline.
+                syncDeliveryStatus()
+                // Finally pull any history envelopes another own device
+                // backfilled for this installation.
+                syncHistory()
+            } finally {
+                catchUpRunning = false
+                lastCatchUpFinishedAt = System.currentTimeMillis()
+            }
         }
+    }
+
+    /**
+     * Stores messages while the process is still handling an FCM push, so the
+     * tapped notification opens a conversation that already contains the new
+     * message instead of waiting for the cold-start catch-up. Best effort: the
+     * normal catch-up still runs (and is idempotent) if this is cancelled.
+     */
+    suspend fun prefetchOnPush(force: Boolean = false) = withContext(Dispatchers.IO) {
+        // The push may have cold-started the process, in which case prewarm()
+        // already pulled this message; do not repeat the call. When the caller
+        // still cannot find the pushed row it passes force=true so a stale
+        // cold-start timestamp can never leave a notification on a placeholder.
+        if (!force && System.currentTimeMillis() - lastCatchUpFinishedAt < COLD_START_WINDOW_MS) {
+            return@withContext
+        }
+        syncMutex.withLock { syncInternal() }
     }
 
     // ---------------------------------------------------------------------
@@ -122,14 +248,26 @@ class ChatRepository(private val container: AppContainer) {
         try {
             val peers = withContext(Dispatchers.IO) { api.peers() }
             _peers.value = peers
+            // Persist the list so an offline launch can still show chats.
+            container.cachePeers(peers)
             // Cache names so a background push can say "alice" instead of
             // "User 1" on the lock screen.
             peers.forEach { container.cachePeerName(it.id, it.username) }
+
+            // A contact who reinstalled has a new identity; a leftover session
+            // would keep producing messages their new install cannot read.
+            withContext(Dispatchers.IO) { reconcilePeerIdentities(peers) }
             // Seed presence from REST so a fresh connect with an offline peer
-            // shows "Last seen ..." instead of the encryption fallback. Live
-            // user_status frames overwrite this immediately.
-            if (_peerPresence.value == null) {
-                peers.firstOrNull()?.let { _peerPresence.value = it }
+            // shows "Last seen ..." instead of the encryption fallback. REST is
+            // a full snapshot, so it also corrects a stale "online" left behind
+            // by an offline frame that was missed while reconnecting; a live
+            // frame that arrived after this fetch still wins.
+            val snapshotAt = System.currentTimeMillis() / 1000
+            _presenceByUser.update { known ->
+                peers.fold(known) { acc, peer ->
+                    val frameAt = presenceFrameAt[peer.id] ?: 0L
+                    if (frameAt >= snapshotAt) acc else acc + (peer.id to peer)
+                }
             }
             _lastError.value = null
         } catch (e: Exception) {
@@ -137,6 +275,35 @@ class ChatRepository(private val container: AppContainer) {
             _lastError.value = e.message ?: e.javaClass.simpleName
         } finally {
             _peersLoaded.value = true
+        }
+    }
+
+    /**
+     * Drops a local session when the peer's server identity has changed.
+     *
+     * The identity probe is a cheap lookup that does not consume a one-time
+     * prekey, and it runs at most once per [IDENTITY_CHECK_TTL_MS] per peer so
+     * a resume does not spam the server. When the identity differs, deleting
+     * the session makes the next [SignalManager.encrypt] fetch a fresh bundle
+     * and send a PreKeySignalMessage — which both sides can read.
+     */
+    private suspend fun reconcilePeerIdentities(peers: List<Peer>) {
+        val now = System.currentTimeMillis()
+        for (peer in peers) {
+            val checkedAt = identityCheckedAt[peer.id] ?: 0L
+            if (now - checkedAt < IDENTITY_CHECK_TTL_MS) continue
+
+            val identities = runCatching { api.fetchIdentities(peer.id) }.getOrNull() ?: continue
+            identityCheckedAt[peer.id] = now
+
+            for (identity in identities) {
+                if (signal.hasSession(peer.id, identity.signalDeviceId) &&
+                    !signal.identityMatches(peer.id, identity.signalDeviceId, identity.identityKey)
+                ) {
+                    Log.i(TAG, "peer ${peer.id} device ${identity.signalDeviceId} identity changed; dropping stale session")
+                    signal.resetSession(peer.id, identity.signalDeviceId)
+                }
+            }
         }
     }
 
@@ -184,15 +351,21 @@ class ChatRepository(private val container: AppContainer) {
                         val stored = storeRemote(
                             dto.id, dto.senderId, dto.recipientId, dto.ciphertext,
                             dto.clientMessageId, dto.timestamp, dto.deliveredAt, dto.readAt,
-                            dto.replyToId, dto.deletedAt
+                            dto.replyToId, dto.deletedAt, dto.attachmentId, dto.reactions,
+                            authoritativeReactions = true,
+                            senderSignalDeviceId = dto.senderSignalDeviceId,
+                            isHistory = dto.isHistory
                         )
                         // ACK inbound messages we have locally but the server
                         // hasn't recorded as delivered yet (e.g. the ACK was
                         // lost when the process was killed/frozen).
-                        if (stored && dto.senderId != container.userId() && dto.deliveredAt == null) {
+                        if (stored && dto.senderId != container.userId() &&
+                            dto.deliveredAt == null && !dto.isHistory
+                        ) {
                             ackableIds.add(dto.id)
                         }
                     }
+                    // Always advance for every message so the sweep makes progress.
                 }
                 if (ackableIds.isNotEmpty()) {
                     sendDeliveryAcks(ackableIds)
@@ -202,7 +375,9 @@ class ChatRepository(private val container: AppContainer) {
     }
 
     private fun syncInternal() {
-        var after = dao.maxServerId() ?: 0L
+        // Start from whichever is further ahead: the newest stored row, or the
+        // persisted cursor that also accounts for messages we had to skip.
+        var after = maxOf(dao.maxServerId() ?: 0L, container.syncCursor())
 
         while (true) {
             val page = try {
@@ -219,14 +394,21 @@ class ChatRepository(private val container: AppContainer) {
                 val stored = storeRemote(
                     dto.id, dto.senderId, dto.recipientId, dto.ciphertext,
                     dto.clientMessageId, dto.timestamp, dto.deliveredAt, dto.readAt,
-                    dto.replyToId, dto.deletedAt
+                    dto.replyToId, dto.deletedAt, dto.attachmentId, dto.reactions,
+                    authoritativeReactions = true,
+                    senderSignalDeviceId = dto.senderSignalDeviceId,
+                    isHistory = dto.isHistory
                 )
                 // Only ACK messages addressed to us that are now genuinely
                 // persisted locally, and only if the server has not already
-                // recorded delivery.
-                if (stored && dto.senderId != container.userId() && dto.deliveredAt == null) {
+                // recorded delivery. Backfilled history is already read.
+                if (stored && dto.senderId != container.userId() &&
+                    dto.deliveredAt == null && !dto.isHistory
+                ) {
                     ackableIds.add(dto.id)
                 }
+                // Always advance the cursor even for undecryptable messages so
+                // the sync loop makes progress.
                 if (dto.id > latest) latest = dto.id
             }
 
@@ -234,8 +416,15 @@ class ChatRepository(private val container: AppContainer) {
                 sendDeliveryAcks(ackableIds)
             }
 
+            if (latest > after) {
+                // Persist before the next page/return: an undecryptable message
+                // is never stored, so the DB high-water mark alone would keep
+                // re-fetching it forever.
+                container.setSyncCursor(latest)
+                after = latest
+            }
+
             if (!page.hasMore || page.messages.isEmpty()) return
-            after = latest
         }
     }
 
@@ -257,6 +446,165 @@ class ChatRepository(private val container: AppContainer) {
         // Advance to the server's clock, never backwards, so a skewed device
         // clock cannot make the cursor skip tombstones.
         container.setDeletionsSyncedAt(maxOf(since, page.now))
+    }
+
+    /**
+     * Pulls history envelopes that another own installation backfilled for this
+     * newly linked device. Only rows flagged `is_history` are stored here; live
+     * messages keep flowing through the normal sync path.
+     */
+    suspend fun syncHistory(force: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!force &&
+            System.currentTimeMillis() - container.historySweptAt() < HISTORY_SWEEP_COOLDOWN_MS
+        ) {
+            return@withContext
+        }
+        syncMutex.withLock {
+            var after = 0L
+            var pages = 0
+            while (pages < MAX_HISTORY_PAGES) {
+                pages++
+                val page = try {
+                    api.listMessages(after, PAGE_SIZE, historyOnly = true)
+                } catch (e: Exception) {
+                    Log.w(TAG, "history sync failed after $after", e)
+                    return@withLock
+                }
+                var latest = after
+                page.messages.forEach { dto ->
+                    if (dto.isHistory) {
+                        storeRemote(
+                            serverId = dto.id,
+                            senderId = dto.senderId,
+                            recipientId = dto.recipientId,
+                            ciphertext = dto.ciphertext,
+                            clientMessageId = dto.clientMessageId,
+                            timestamp = dto.timestamp,
+                            deliveredAt = dto.deliveredAt,
+                            readAt = dto.readAt,
+                            replyToId = dto.replyToId,
+                            deletedAt = dto.deletedAt,
+                            attachmentId = dto.attachmentId,
+                            reactions = dto.reactions,
+                            authoritativeReactions = true,
+                            senderSignalDeviceId = dto.senderSignalDeviceId,
+                            isHistory = true
+                        )
+                    }
+                    if (dto.id > latest) latest = dto.id
+                }
+                if (!page.hasMore || page.messages.isEmpty() || latest <= after) break
+                after = latest
+            }
+            container.setHistorySweptAt(System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * Asks the account's other linked devices to backfill history for this
+     * installation, then backfills any sibling that lacks envelopes from our
+     * local plaintext cache.
+     */
+    private suspend fun requestHistorySyncAndBackfill() = withContext(Dispatchers.IO) {
+        runCatching { api.requestHistorySync() }
+            .onFailure { Log.w(TAG, "history sync request failed", it) }
+        backfillHistoryForLinkedDevices()
+    }
+
+    private suspend fun backfillHistoryForLinkedDevices() = withContext(Dispatchers.IO) {
+        val devices = try {
+            api.listDevices()
+        } catch (e: Exception) {
+            Log.w(TAG, "history backfill device list failed", e)
+            return@withContext
+        }
+        val ownDeviceId = container.deviceId()
+        for (device in devices) {
+            if (device.current || device.deviceId == ownDeviceId) continue
+            backfillHistoryForTarget(device.deviceId, device.signalDeviceId)
+        }
+    }
+
+    /** Backfills history for one sibling device identified by a WS request. */
+    private suspend fun backfillHistoryForRequester(targetDeviceId: String) = withContext(Dispatchers.IO) {
+        if (targetDeviceId.isBlank() || targetDeviceId == container.deviceId()) return@withContext
+        val devices = try {
+            api.listDevices()
+        } catch (e: Exception) {
+            Log.w(TAG, "history request device list failed", e)
+            return@withContext
+        }
+        val target = devices.firstOrNull { it.deviceId == targetDeviceId && !it.current }
+            ?: return@withContext
+        backfillHistoryForTarget(target.deviceId, target.signalDeviceId)
+    }
+
+    /**
+     * Sweeps messages that still lack an envelope for [targetDeviceId] and
+     * encrypts our local plaintext copies for that device. A persisted cursor
+     * per target skips IDs this device does not hold locally so siblings can
+     * each contribute what they have without looping forever.
+     */
+    private suspend fun backfillHistoryForTarget(
+        targetDeviceId: String,
+        targetSignalDeviceId: Int
+    ) = withContext(Dispatchers.IO) {
+        backfillMutex.withLock {
+            val selfId = container.userId()
+            var cursor = container.historyBackfillCursor(targetDeviceId)
+            var pages = 0
+            while (pages < MAX_HISTORY_PAGES) {
+                pages++
+                val page = try {
+                    api.historyNeeded(targetDeviceId, cursor, HISTORY_BACKFILL_PAGE)
+                } catch (e: Exception) {
+                    Log.w(TAG, "history-needed failed for $targetDeviceId", e)
+                    return@withLock
+                }
+                if (page.messageIds.isEmpty()) break
+                val maxId = page.messageIds.maxOrNull() ?: break
+                val rows = try {
+                    dao.findByServerIds(page.messageIds)
+                } catch (e: Exception) {
+                    Log.w(TAG, "history row lookup failed", e)
+                    emptyList()
+                }
+                val byId = rows.asSequence()
+                    .filter {
+                        it.serverId != null && it.body.isNotEmpty() &&
+                            !it.deletedForEveryone && !it.deletedLocally
+                    }
+                    .associateBy { it.serverId!! }
+                val envelopes = ArrayList<HistoryEnvelope>()
+                for (id in page.messageIds) {
+                    val row = byId[id] ?: continue
+                    val ciphertext = try {
+                        signal.encryptForDevice(
+                            selfId, targetDeviceId, targetSignalDeviceId, row.body, api
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "history encrypt failed for message $id", e)
+                        null
+                    }
+                    if (ciphertext != null) {
+                        envelopes.add(HistoryEnvelope(id, B64.encode(ciphertext)))
+                    }
+                }
+                if (envelopes.isNotEmpty()) {
+                    try {
+                        api.uploadHistory(targetDeviceId, envelopes)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "history upload failed for $targetDeviceId", e)
+                        return@withLock
+                    }
+                }
+                if (maxId > cursor) {
+                    cursor = maxId
+                    container.setHistoryBackfillCursor(targetDeviceId, cursor)
+                }
+                if (!page.hasMore) break
+            }
+        }
     }
 
     /**
@@ -322,9 +670,23 @@ class ChatRepository(private val container: AppContainer) {
                     Log.w(TAG, "read lookup failed for peer $peerId", e)
                     return@withContext
                 }
+
+                val now = System.currentTimeMillis() / 1000
+                // Clear local unread for every inbound row, including rows
+                // without a server id; otherwise the badge can stick forever.
+                dao.markAllInboundReadLocally(peerId, now)
+                // Keep the notification seen floor in step with what is on
+                // screen, even if the screen's notification clear is delayed.
+                runCatching {
+                    com.nanu.chat.signalpoc.fcm.MessageNotifier.markSeen(
+                        container.context,
+                        peerId,
+                        dao.maxInboundServerIdForPeer(peerId)
+                    )
+                }
                 if (ids.isEmpty()) return@withContext
 
-                dao.markInboundReadByServerIds(ids, System.currentTimeMillis() / 1000)
+                dao.markInboundReadByServerIds(ids, now)
                 if (!container.readReceiptsEnabled()) return@withContext
 
                 try {
@@ -340,6 +702,23 @@ class ChatRepository(private val container: AppContainer) {
     // ---------------------------------------------------------------------
     // Sending
     // ---------------------------------------------------------------------
+
+    /**
+     * Encrypts [text] for every active peer device (plus this account's other
+     * devices for sync) and returns the primary legacy ciphertext alongside the
+     * per-device envelopes. Falls back to the legacy single ciphertext when the
+     * peer has no registered device list.
+     */
+    private fun encryptForSend(peerId: Long, text: String): Pair<String, List<OutgoingEnvelope>> {
+        val envelopes = signal.encryptForDevices(container.userId(), peerId, text, api)
+        if (envelopes.isEmpty()) {
+            val legacy = signal.encrypt(peerId, text, api)
+            return B64.encode(legacy) to emptyList()
+        }
+        val primary = envelopes.firstOrNull { it.userId == peerId }?.ciphertextB64
+            ?: B64.encode(signal.encrypt(peerId, text, api))
+        return primary to envelopes
+    }
 
     /** Encrypts, posts and reconciles the optimistic local row. */
     suspend fun send(
@@ -362,8 +741,16 @@ class ChatRepository(private val container: AppContainer) {
         )
 
         try {
-            val ciphertext = signal.encrypt(peerId, text, api)
-            val sent = api.sendMessage(peerId, B64.encode(ciphertext), clientId, replyToServerId)
+            val (primary, envelopes) = encryptForSend(peerId, text)
+            val sent = api.sendMessage(
+                recipientId = peerId,
+                ciphertextB64 = primary,
+                clientMessageId = clientId,
+                replyToId = replyToServerId,
+                messageType = "text",
+                mediaKind = "text",
+                envelopes = envelopes
+            )
             if (rowId > 0) dao.markSent(rowId, sent.id, sent.timestamp)
             Result.success(Unit)
         } catch (e: Exception) {
@@ -374,34 +761,581 @@ class ChatRepository(private val container: AppContainer) {
         }
     }
 
+    /**
+     * Sends an image: the bytes are sealed with a one-off AES-256-GCM key and
+     * uploaded as ciphertext; the key rides inside the Signal-encrypted body.
+     * The server therefore only ever holds bytes it cannot read.
+     */
+    suspend fun sendImage(
+        peerId: Long,
+        bytes: ByteArray,
+        width: Int,
+        height: Int,
+        replyToServerId: Long? = null,
+        fileName: String = "photo.jpg",
+        mime: String = "image/jpeg",
+        sticker: Boolean = false,
+        hd: Boolean = false,
+        caption: String = "",
+        viewOnce: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (bytes.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Empty image"))
+        }
+
+        val (payload, key) = AttachmentCrypto.seal(bytes)
+        val body = AttachmentEnvelope.encode(
+            AttachmentEnvelope.Meta(
+                key = key,
+                width = width,
+                height = height,
+                mime = mime,
+                name = fileName,
+                size = bytes.size.toLong(),
+                sticker = sticker,
+                hd = hd,
+                caption = caption,
+                viewOnce = viewOnce,
+                thumb = AttachmentEnvelope.makeThumb(bytes)
+            )
+        )
+
+        val clientId = UUID.randomUUID().toString()
+        val rowId = dao.insert(
+            ChatMessageEntity(
+                serverId = null,
+                clientId = clientId,
+                peerId = peerId,
+                body = body,
+                outgoing = true,
+                timestamp = System.currentTimeMillis() / 1000,
+                status = STATUS_PENDING,
+                replyToServerId = replyToServerId
+            )
+        )
+
+        try {
+            val attachmentId = api.uploadAttachment(payload)
+            if (rowId > 0) {
+                val path = AttachmentFiles.write(container.context, attachmentId, bytes)
+                dao.setAttachment(rowId, attachmentId, path)
+            }
+            val (primary, envelopes) = encryptForSend(peerId, body)
+            val sent = api.sendMessage(
+                recipientId = peerId,
+                ciphertextB64 = primary,
+                envelopes = envelopes,
+                clientMessageId = clientId,
+                replyToId = replyToServerId,
+                messageType = "attachment",
+                attachmentId = attachmentId,
+                mediaKind = when {
+                    sticker -> "sticker"
+                    mime == "image/gif" -> "gif"
+                    else -> "photo"
+                }
+            )
+            if (rowId > 0) dao.markSent(rowId, sent.id, sent.timestamp)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "image send failed for $clientId", e)
+            if (rowId > 0) dao.markFailed(rowId)
+            _lastError.value = e.message ?: e.javaClass.simpleName
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Sends a video recorded in the in-app camera (or picked from the gallery)
+     * through the same sealed-attachment path as photos. The envelope carries
+     * duration, dimensions, a tiny poster frame and the round-note flag so the
+     * receiver can draw WhatsApp's video bubble or circular video note.
+     */
+    suspend fun sendVideo(
+        peerId: Long,
+        bytes: ByteArray,
+        width: Int,
+        height: Int,
+        durationMs: Long,
+        fileName: String = "video.mp4",
+        mime: String = "video/mp4",
+        replyToServerId: Long? = null,
+        hd: Boolean = false,
+        caption: String = "",
+        videoNote: Boolean = false,
+        thumb: String? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (bytes.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Empty video"))
+        }
+        val (payload, key) = AttachmentCrypto.seal(bytes)
+        val body = AttachmentEnvelope.encode(
+            AttachmentEnvelope.Meta(
+                key = key,
+                width = width,
+                height = height,
+                mime = mime,
+                name = fileName,
+                size = bytes.size.toLong(),
+                durationMs = durationMs,
+                hd = hd,
+                caption = caption,
+                videoNote = videoNote,
+                thumb = thumb
+            )
+        )
+        val clientId = UUID.randomUUID().toString()
+        val rowId = dao.insert(
+            ChatMessageEntity(
+                serverId = null,
+                clientId = clientId,
+                peerId = peerId,
+                body = body,
+                outgoing = true,
+                timestamp = System.currentTimeMillis() / 1000,
+                status = STATUS_PENDING,
+                replyToServerId = replyToServerId
+            )
+        )
+        try {
+            val attachmentId = api.uploadAttachment(payload)
+            if (rowId > 0) {
+                val path = AttachmentFiles.write(container.context, attachmentId, bytes)
+                dao.setAttachment(rowId, attachmentId, path)
+            }
+            val (primary, envelopes) = encryptForSend(peerId, body)
+            val sent = api.sendMessage(
+                recipientId = peerId,
+                ciphertextB64 = primary,
+                envelopes = envelopes,
+                clientMessageId = clientId,
+                replyToId = replyToServerId,
+                messageType = "attachment",
+                attachmentId = attachmentId,
+                mediaKind = if (videoNote) "video_note" else "video"
+            )
+            if (rowId > 0) dao.markSent(rowId, sent.id, sent.timestamp)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "video send failed for $clientId", e)
+            if (rowId > 0) dao.markFailed(rowId)
+            _lastError.value = e.message ?: e.javaClass.simpleName
+            Result.failure(e)
+        }
+    }
+
+    /** Sends an arbitrary document through the same encrypted attachment path. */
+    suspend fun sendDocument(
+        peerId: Long,
+        bytes: ByteArray,
+        fileName: String,
+        mime: String,
+        replyToServerId: Long? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (bytes.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Empty file"))
+        }
+        val (payload, key) = AttachmentCrypto.seal(bytes)
+        val body = AttachmentEnvelope.encode(
+            AttachmentEnvelope.Meta(
+                key = key,
+                width = 0,
+                height = 0,
+                mime = mime,
+                name = fileName,
+                size = bytes.size.toLong()
+            )
+        )
+        val clientId = UUID.randomUUID().toString()
+        val rowId = dao.insert(
+            ChatMessageEntity(
+                serverId = null,
+                clientId = clientId,
+                peerId = peerId,
+                body = body,
+                outgoing = true,
+                timestamp = System.currentTimeMillis() / 1000,
+                status = STATUS_PENDING,
+                replyToServerId = replyToServerId
+            )
+        )
+        try {
+            val attachmentId = api.uploadAttachment(payload)
+            if (rowId > 0) {
+                val path = AttachmentFiles.write(container.context, attachmentId, bytes)
+                dao.setAttachment(rowId, attachmentId, path)
+            }
+            val (primary, envelopes) = encryptForSend(peerId, body)
+            val sent = api.sendMessage(
+                recipientId = peerId,
+                ciphertextB64 = primary,
+                envelopes = envelopes,
+                clientMessageId = clientId,
+                replyToId = replyToServerId,
+                messageType = "attachment",
+                attachmentId = attachmentId,
+                mediaKind = "document"
+            )
+            if (rowId > 0) dao.markSent(rowId, sent.id, sent.timestamp)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "document send failed for $clientId", e)
+            if (rowId > 0) dao.markFailed(rowId)
+            _lastError.value = e.message ?: e.javaClass.simpleName
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Streaming variant of [sendDocument] for arbitrarily large files: seals
+     * the plaintext file to a temp ciphertext file on disk, uploads it without
+     * buffering in memory, then caches the plaintext under the attachment id.
+     * Ownership of [plaintext] passes to this call; it is moved into the cache
+     * on success and deleted on failure.
+     */
+    suspend fun sendDocumentFile(
+        peerId: Long,
+        plaintext: File,
+        fileName: String,
+        mime: String,
+        replyToServerId: Long? = null
+    ): Result<Unit> = sendEncryptedFile(
+        peerId = peerId,
+        plaintext = plaintext,
+        replyToServerId = replyToServerId,
+        mediaKind = "document"
+    ) { key, size ->
+        AttachmentEnvelope.Meta(
+            key = key,
+            width = 0,
+            height = 0,
+            mime = mime,
+            name = fileName,
+            size = size
+        )
+    }
+
+    /**
+     * Streaming variant of [sendVideo] for gallery clips larger than memory:
+     * the plaintext temp file is encrypted to disk and uploaded as ciphertext.
+     */
+    suspend fun sendVideoFile(
+        peerId: Long,
+        plaintext: File,
+        width: Int,
+        height: Int,
+        durationMs: Long,
+        fileName: String = "video.mp4",
+        mime: String = "video/mp4",
+        replyToServerId: Long? = null,
+        hd: Boolean = false,
+        caption: String = "",
+        videoNote: Boolean = false,
+        thumb: String? = null
+    ): Result<Unit> = sendEncryptedFile(
+        peerId = peerId,
+        plaintext = plaintext,
+        replyToServerId = replyToServerId,
+        mediaKind = if (videoNote) "video_note" else "video"
+    ) { key, size ->
+        AttachmentEnvelope.Meta(
+            key = key,
+            width = width,
+            height = height,
+            mime = mime,
+            name = fileName,
+            size = size,
+            durationMs = durationMs,
+            hd = hd,
+            caption = caption,
+            videoNote = videoNote,
+            thumb = thumb
+        )
+    }
+
+    /**
+     * Shared streaming send path for large attachments. Streams [plaintext]
+     * through AES-GCM into a temp payload file, uploads that file, moves the
+     * plaintext into the local attachment cache and posts the encrypted
+     * attachment message pointing at the server row.
+     */
+    private suspend fun sendEncryptedFile(
+        peerId: Long,
+        plaintext: File,
+        replyToServerId: Long?,
+        mediaKind: String,
+        meta: (key: String, size: Long) -> AttachmentEnvelope.Meta
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!plaintext.isFile || plaintext.length() == 0L) {
+            plaintext.delete()
+            return@withContext Result.failure(IllegalArgumentException("Empty file"))
+        }
+        val payload = AttachmentFiles.tempPayload(container.context)
+        var clientId: String? = null
+        var rowId = -1L
+        try {
+            val sealed = AttachmentCrypto.sealFile(plaintext, payload)
+            val body = AttachmentEnvelope.encode(meta(sealed.key, sealed.plaintextSize))
+            val id = UUID.randomUUID().toString()
+            clientId = id
+            rowId = dao.insert(
+                ChatMessageEntity(
+                    serverId = null,
+                    clientId = id,
+                    peerId = peerId,
+                    body = body,
+                    outgoing = true,
+                    timestamp = System.currentTimeMillis() / 1000,
+                    status = STATUS_PENDING,
+                    replyToServerId = replyToServerId
+                )
+            )
+            val attachmentId = api.uploadAttachment(payload)
+            if (rowId > 0) {
+                val path = AttachmentFiles.adopt(container.context, attachmentId, plaintext)
+                dao.setAttachment(rowId, attachmentId, path)
+            } else {
+                plaintext.delete()
+            }
+            val (primary, envelopes) = encryptForSend(peerId, body)
+            val sent = api.sendMessage(
+                recipientId = peerId,
+                ciphertextB64 = primary,
+                envelopes = envelopes,
+                clientMessageId = id,
+                replyToId = replyToServerId,
+                messageType = "attachment",
+                attachmentId = attachmentId,
+                mediaKind = mediaKind
+            )
+            if (rowId > 0) dao.markSent(rowId, sent.id, sent.timestamp)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "file send failed for ${clientId ?: "?"}", e)
+            if (rowId > 0) dao.markFailed(rowId)
+            plaintext.delete()
+            _lastError.value = e.message ?: e.javaClass.simpleName
+            Result.failure(e)
+        } finally {
+            payload.delete()
+        }
+    }
+
+    /**
+     * Sends a recorded voice note. The audio bytes take exactly the same
+     * encrypted path as a photo; only the envelope metadata differs, which lets
+     * the receiver render a player instead of an image.
+     */
+    suspend fun sendVoice(
+        peerId: Long,
+        bytes: ByteArray,
+        durationMs: Long,
+        replyToServerId: Long? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (bytes.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Empty recording"))
+        }
+
+        val (payload, key) = AttachmentCrypto.seal(bytes)
+        val body = AttachmentEnvelope.encode(
+            AttachmentEnvelope.Meta(
+                key = key,
+                width = 0,
+                height = 0,
+                mime = "audio/mp4",
+                name = "voice.m4a",
+                size = bytes.size.toLong(),
+                durationMs = durationMs
+            )
+        )
+
+        val clientId = UUID.randomUUID().toString()
+        val rowId = dao.insert(
+            ChatMessageEntity(
+                serverId = null,
+                clientId = clientId,
+                peerId = peerId,
+                body = body,
+                outgoing = true,
+                timestamp = System.currentTimeMillis() / 1000,
+                status = STATUS_PENDING,
+                replyToServerId = replyToServerId
+            )
+        )
+
+        try {
+            val attachmentId = api.uploadAttachment(payload)
+            if (rowId > 0) {
+                val path = AttachmentFiles.write(container.context, attachmentId, bytes)
+                dao.setAttachment(rowId, attachmentId, path)
+            }
+            val (primary, envelopes) = encryptForSend(peerId, body)
+            val sent = api.sendMessage(
+                recipientId = peerId,
+                ciphertextB64 = primary,
+                envelopes = envelopes,
+                clientMessageId = clientId,
+                replyToId = replyToServerId,
+                messageType = "attachment",
+                attachmentId = attachmentId,
+                mediaKind = "voice"
+            )
+            if (rowId > 0) dao.markSent(rowId, sent.id, sent.timestamp)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "voice send failed for $clientId", e)
+            if (rowId > 0) dao.markFailed(rowId)
+            _lastError.value = e.message ?: e.javaClass.simpleName
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Downloads, decrypts and caches the media behind [message]. Returns the
+     * local file path, or null when the message carries no media or the
+     * download/decrypt failed.
+     */
+    suspend fun loadAttachment(message: ChatMessageEntity): String? = withContext(Dispatchers.IO) {
+        val attachmentId = message.attachmentId ?: return@withContext null
+        AttachmentFiles.pathIfCached(container.context, attachmentId)?.let { cached ->
+            // Backfill the user-visible folder for media cached by an older
+            // build; new downloads are saved below. View-once media is never
+            // copied out: it must not survive in the gallery.
+            if (!message.outgoing) {
+                val meta = AttachmentEnvelope.decode(message.body)
+                if (meta != null &&
+                    !meta.viewOnce &&
+                    !AttachmentEnvelope.isSticker(meta) &&
+                    !ReceivedMedia.isSaved(container.context, attachmentId, meta)
+                ) {
+                    runCatching {
+                        ReceivedMedia.saveFromFile(
+                            container.context,
+                            attachmentId,
+                            File(cached),
+                            meta
+                        )
+                    }
+                }
+            }
+            return@withContext cached
+        }
+
+        val meta = AttachmentEnvelope.decode(message.body) ?: return@withContext null
+        val payload = AttachmentFiles.tempPayload(container.context)
+        val plaintext = AttachmentFiles.tempPlaintext(container.context)
+        try {
+            try {
+                api.downloadAttachmentToFile(attachmentId, payload)
+            } catch (e: Exception) {
+                Log.w(TAG, "attachment $attachmentId download failed", e)
+                return@withContext null
+            }
+            val decrypted = AttachmentCrypto.openFile(payload, plaintext, meta.key)
+            if (decrypted == null) {
+                Log.w(TAG, "attachment $attachmentId failed to decrypt")
+                plaintext.delete()
+                return@withContext null
+            }
+            val path = AttachmentFiles.adopt(container.context, attachmentId, plaintext)
+            if (path != null) {
+                dao.setAttachmentPath(attachmentId, path)
+                // Received media is copied into the WhatsApp-style NanuChat
+                // media tree so it survives cache eviction. Photos and videos
+                // are indexed by the gallery; stickers and GIFs stay out of it
+                // (`.nomedia`). View-once media stays in the app-private cache
+                // only, so it never reaches the gallery or a file manager.
+                if (!message.outgoing && !meta.viewOnce && !AttachmentEnvelope.isSticker(meta)) {
+                    runCatching {
+                        ReceivedMedia.saveFromFile(
+                            container.context,
+                            attachmentId,
+                            File(path),
+                            meta
+                        )
+                    }
+                }
+            } else {
+                plaintext.delete()
+            }
+            path
+        } finally {
+            payload.delete()
+            if (plaintext.exists()) plaintext.delete()
+        }
+    }
+
+    /**
+     * A freshly received sticker is already on disk in the public sticker
+     * folder, so the picker only needs to re-read it. Without this the sticker
+     * would stay invisible until the next cold start.
+     */
+    private fun publishSticker(meta: AttachmentEnvelope.Meta) {
+        if (!AttachmentEnvelope.isSticker(meta)) return
+        runCatching { container.stickerStore.refresh() }
+    }
+
     // ---------------------------------------------------------------------
     // Typing indicator
     // ---------------------------------------------------------------------
-
     @Volatile
     private var typingJob: Job? = null
+
+    /** The peer the running [typingJob] is announcing, so a stop is targeted. */
+    private var typingJobPeer: Long? = null
 
     /**
      * Starts (or restarts) the typing indicator loop for [peerId]. The frame
      * is sent immediately and then refreshed every 5 s so a dropped reconnect
      * cannot leave the peer's indicator running: it expires after ~6 s.
+     *
+     * The loop is capped and always owned by [typingJobPeer]: an unterminated
+     * loop used to survive the chat screen being closed and keep announcing
+     * "typing" to a conversation nobody was looking at.
      */
     fun startTyping(peerId: Long) {
         typingJob?.cancel()
+        typingJobPeer = peerId
         typingJob = scope.launch {
-            sendTypingFrame(peerId, true)
-            while (true) {
-                delay(5_000)
+            try {
                 sendTypingFrame(peerId, true)
+                var refreshes = 0
+                while (refreshes < MAX_TYPING_REFRESHES) {
+                    delay(TYPING_REFRESH_MS)
+                    sendTypingFrame(peerId, true)
+                    refreshes++
+                }
+            } finally {
+                // If the loop ends by itself (cap reached), make sure the peer
+                // is told to hide the indicator.
+                if (typingJobPeer == peerId) {
+                    typingJobPeer = null
+                    sendTypingFrame(peerId, false)
+                }
             }
         }
     }
 
     /** Stops the typing indicator for [peerId]. Safe to call repeatedly. */
     fun stopTyping(peerId: Long) {
+        if (typingJobPeer == peerId) {
+            typingJob?.cancel()
+            typingJob = null
+            typingJobPeer = null
+        }
+        scope.launch { sendTypingFrame(peerId, false) }
+    }
+
+    /**
+     * Cancels whatever typing loop is running. Used when the socket goes away
+     * or the app leaves the foreground, so no conversation is left "typing".
+     */
+    fun stopAllTyping() {
+        val peer = typingJobPeer ?: return
         typingJob?.cancel()
         typingJob = null
-        scope.launch { sendTypingFrame(peerId, false) }
+        typingJobPeer = null
+        scope.launch { sendTypingFrame(peer, false) }
     }
 
     private suspend fun sendTypingFrame(peerId: Long, typing: Boolean) {
@@ -456,6 +1390,197 @@ class ChatRepository(private val container: AppContainer) {
     }
 
     // ---------------------------------------------------------------------
+    // Editing
+    // ---------------------------------------------------------------------
+
+    /**
+     * Edits an outgoing message: the new text is re-encrypted for the peer,
+     * sent to the server, and written back to the local row. The server keeps
+     * the old ciphertext in `edited_body`; the client stores the new body and
+     * the edit timestamp so the bubble can show "Edited".
+     *
+     * Returns true when the edit succeeded so the UI can leave edit mode.
+     */
+    suspend fun editMessage(serverId: Long, peerId: Long, newText: String): Boolean =
+        withContext(Dispatchers.IO) {
+            if (newText.isBlank()) return@withContext false
+            try {
+                val previous = dao.findByServerId(serverId)?.body
+                val (primary, envelopes) = encryptForSend(peerId, newText)
+                val editedAt = api.editMessage(serverId, primary, envelopes)
+                val timestamp = if (editedAt > 0) editedAt else System.currentTimeMillis() / 1000
+                dao.updateEdited(serverId, newText, timestamp, previous)
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "edit failed for $serverId", e)
+                _lastError.value = e.message ?: e.javaClass.simpleName
+                false
+            }
+        }
+
+    // ---------------------------------------------------------------------
+    // Message Reactions
+    // ---------------------------------------------------------------------
+
+    /**
+     * Adds or replaces this user's reaction. The server keeps one reaction per
+     * user, so the local row for this user is replaced rather than appended.
+     */
+    fun addReaction(serverId: Long, emoji: String) {
+        val userId = container.userId()
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                try {
+                    api.addReaction(serverId, emoji)
+                    val withoutMine = dao.findByServerId(serverId)?.reactions.orEmpty()
+                        .filter { it.userId != userId }
+                    writeReactions(serverId, withoutMine + Reaction(emoji, userId))
+                } catch (e: Exception) {
+                    Log.w(TAG, "add reaction failed for $serverId", e)
+                    _lastError.value = e.message ?: e.javaClass.simpleName
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes the given emoji from a message. Removing a reaction that is not
+     * there is a no-op, so tapping a chip that is already gone stays safe.
+     */
+    fun removeReaction(serverId: Long, emoji: String) {
+        val userId = container.userId()
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                try {
+                    api.removeReaction(serverId, emoji)
+                    val remaining = dao.findByServerId(serverId)?.reactions.orEmpty()
+                        .filter { it.emoji != emoji && it.userId != userId }
+                    writeReactions(serverId, remaining)
+                } catch (e: Exception) {
+                    Log.w(TAG, "remove reaction failed for $serverId", e)
+                    _lastError.value = e.message ?: e.javaClass.simpleName
+                }
+            }
+        }
+    }
+
+    /** The emoji this user reacted with on a message, or null. */
+    suspend fun getMyReaction(serverId: Long): String? = withContext(Dispatchers.IO) {
+        val userId = container.userId()
+        dao.findByServerId(serverId)?.reactions.orEmpty()
+            .firstOrNull { it.userId == userId }
+            ?.emoji
+    }
+
+    /**
+     * Persists reactions as the object form the type converter expects. Rows
+     * written by older builds (plain emoji arrays) are normalised here, so a
+     * JSON path update never has to depend on the stored shape.
+     */
+    private fun writeReactions(serverId: Long, reactions: List<Reaction>) {
+        val json = if (reactions.isEmpty()) {
+            null
+        } else {
+            JSONObject().put("reactions", JSONArray(reactions.map {
+                JSONObject().put("emoji", it.emoji).put("user_id", it.userId)
+            })).toString()
+        }
+        dao.setReactions(serverId, json)
+    }
+
+    // ---------------------------------------------------------------------
+    // Pin / Star
+    // ---------------------------------------------------------------------
+
+    /** Toggles the pinned state of a message (local only; server not yet notified). */
+    fun setPinned(serverId: Long, pinned: Boolean, pinnedAt: Long = 0L) {
+        scope.launch {
+            try {
+                dao.setPinned(serverId, pinned, pinnedAt)
+            } catch (e: Exception) {
+                Log.w(TAG, "set pinned failed for $serverId", e)
+                _lastError.value = e.message ?: e.javaClass.simpleName
+            }
+        }
+    }
+
+    /** Toggles the starred state of a message (local only; server not yet notified). */
+    fun setStarred(serverId: Long, starred: Boolean) {
+        scope.launch {
+            try {
+                dao.setStarred(serverId, starred)
+            } catch (e: Exception) {
+                Log.w(TAG, "set starred failed for $serverId", e)
+                _lastError.value = e.message ?: e.javaClass.simpleName
+            }
+        }
+    }
+
+    /** Marks a view-once message as opened so the media is never shown again. */
+    fun markViewOnceOpened(serverId: Long) {
+        scope.launch {
+            try {
+                dao.markViewOnceOpened(serverId)
+            } catch (e: Exception) {
+                Log.w(TAG, "mark view-once opened failed for $serverId", e)
+                _lastError.value = e.message ?: e.javaClass.simpleName
+            }
+        }
+    }
+
+    /**
+     * Receiver side: tells the sender the one-time photo was viewed. It reuses
+     * the read receipt for this single message, which the sender renders as
+     * "Opened". View-once rows are excluded from the normal read sweep, so this
+     * fires only when the photo is actually opened.
+     */
+    fun markViewOnceRead(serverId: Long) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                val now = System.currentTimeMillis() / 1000
+                runCatching { dao.markReadByServerIds(listOf(serverId), now) }
+                if (!container.readReceiptsEnabled()) return@withContext
+                runCatching { api.ackRead(listOf(serverId)) }
+                    .onFailure { Log.w(TAG, "view-once read ack failed for $serverId", it) }
+            }
+        }
+    }
+
+    /**
+     * Clears this conversation on this device (Signal's "Clear chat"). Rows
+     * become tombstones, so a later sync will not re-insert the history.
+     */
+    fun clearConversation(peerId: Long) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { dao.hideConversationLocally(peerId) }
+                    .onFailure { Log.w(TAG, "clear conversation failed for $peerId", it) }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Search
+    // ---------------------------------------------------------------------
+
+    /**
+     * Searches this conversation's decrypted bodies for [query]. E2EE means the
+     * server cannot search, so this runs against the local SQLCipher cache.
+     * Returns an empty list for a blank query.
+     */
+    suspend fun search(peerId: Long, query: String): List<ChatMessageEntity> =
+        withContext(Dispatchers.IO) {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) return@withContext emptyList()
+            try {
+                dao.searchForPeer(peerId, trimmed)
+            } catch (e: Exception) {
+                Log.w(TAG, "search failed for $peerId", e)
+                emptyList()
+            }
+        }
+
+    // ---------------------------------------------------------------------
     // WebSocket
     // ---------------------------------------------------------------------
 
@@ -499,6 +1624,7 @@ class ChatRepository(private val container: AppContainer) {
                             // stored, so repair their status explicitly.
                             syncDeliveryStatus()
                             sync()
+                            syncHistory(force = true)
                         }
                     }
                     hasConnectedOnce = true
@@ -513,26 +1639,47 @@ class ChatRepository(private val container: AppContainer) {
                         "message_delivered" -> scope.launch { applyDelivered(payload) }
                         "message_read" -> scope.launch { applyRead(payload) }
                         "message_deleted" -> scope.launch { applyDeleted(payload) }
+                        "message_edited" -> scope.launch { applyEdited(payload) }
+                        "message_reaction_added" -> scope.launch { applyReactionAdded(payload) }
+                        "message_reaction_removed" -> scope.launch { applyReactionRemoved(payload) }
+                        "history_synced" -> scope.launch { syncHistory(force = true) }
+                        "history_request" -> scope.launch {
+                            backfillHistoryForRequester(payload.optString("requester_device_id"))
+                        }
                         "typing" -> {
                             val typing = payload.optBoolean("typing", false)
-                            applyPeerTyping(typing)
+                            val from = payload.optLong("user_id", 0L).takeIf { it > 0L }
+                                ?: payload.optLong("recipient_id", 0L).takeIf { it > 0L }
+                            if (from != null && from != container.userId() && isKnownPeer(from)) {
+                                applyPeerTyping(from, typing)
+                            }
                         }
                         "user_status" -> {
                             val userId = payload.optLong("user_id", 0L)
-                            if (userId == container.userId()) return@onFrame
+                            if (userId <= 0L || userId == container.userId()) return@onFrame
+                            if (!isKnownPeer(userId)) return@onFrame
                             val online = payload.optBoolean("online", false)
                             val lastSeenAt = if (payload.isNull("last_seen_at")) null else payload.optLong("last_seen_at").takeIf { it > 0L }
                             val presenceVisible = payload.optBoolean("presence_visible", true)
-                            val known = _peerPresence.value
-                            _peerPresence.value = Peer(
+                            val known = _presenceByUser.value[userId]
+                            val peer = Peer(
                                 id = userId,
                                 // user_status carries no name; keep the one we
                                 // already learned from REST.
-                                username = known?.takeIf { it.id == userId }?.username.orEmpty(),
+                                username = known?.username.orEmpty(),
                                 online = online,
                                 lastSeenAt = lastSeenAt,
                                 presenceVisible = presenceVisible
                             )
+                            presenceFrameAt[userId] = System.currentTimeMillis() / 1000
+                            _presenceByUser.update { it + (userId to peer) }
+                            // A peer that just went offline cannot be typing:
+                            // their stop frame may never have been sent.
+                            if (!online && _typingPeer.value == userId) {
+                                typingExpiryJob?.cancel()
+                                typingExpiryJob = null
+                                _typingPeer.value = null
+                            }
                         }
                         "error" -> _lastError.value = payload.optString("message")
                         else -> Unit
@@ -559,25 +1706,42 @@ class ChatRepository(private val container: AppContainer) {
     // ---------------------------------------------------------------------
 
     /**
-     * Applies a peer typing state. A server restart or a killed sender cannot
-     * send `typing: false`, so the indicator auto-expires locally.
+     * Whether [userId] is someone this account actually has a conversation
+     * list entry for. Guards against a stray presence/typing frame (or a
+     * server-side fan-out bug) painting a header it does not belong to.
      */
-    private fun applyPeerTyping(typing: Boolean) {
+    private fun isKnownPeer(userId: Long): Boolean {
+        val known = _peers.value
+        // Before the first peer fetch nothing is filtered: the alternative is
+        // dropping legitimate status for the first seconds after a cold start.
+        return known.isEmpty() || known.any { it.id == userId }
+    }
+
+    /**
+     * Applies a typing state reported by [peerId]. A server restart or a killed
+     * sender cannot send `typing: false`, so the indicator auto-expires locally.
+     */
+    private fun applyPeerTyping(peerId: Long, typing: Boolean) {
+        Log.d(TAG, "peer $peerId typing=$typing")
         typingExpiryJob?.cancel()
-        _peerTyping.value = typing
-        if (!typing) return
+        if (!typing) {
+            if (_typingPeer.value == peerId) _typingPeer.value = null
+            return
+        }
+        _typingPeer.value = peerId
         typingExpiryJob = scope.launch {
             delay(TYPING_TIMEOUT_MS)
-            _peerTyping.value = false
+            if (_typingPeer.value == peerId) _typingPeer.value = null
         }
     }
 
     /** Drops every transient peer state after a socket drop. */
     private fun clearTransientPeerState() {
-        _peerTyping.value = false
+        _typingPeer.value = null
         typingExpiryJob?.cancel()
         typingExpiryJob = null
-        _peerPresence.value = null
+        _presenceByUser.value = emptyMap()
+        presenceFrameAt.clear()
     }
 
     private suspend fun storePushed(payload: JSONObject) = withContext(Dispatchers.IO) {
@@ -585,42 +1749,80 @@ class ChatRepository(private val container: AppContainer) {
         val sender = payload.optLong("sender_id")
         val ciphertext = payload.optString("ciphertext")
         if (serverId == 0L || sender == 0L || ciphertext.isEmpty()) return@withContext
-        // Our own sends are relayed back to the sender's socket; the optimistic
-        // row is already stored and reconciling it here would decrypt with the
-        // wrong session.
-        if (sender == container.userId()) return@withContext
+        val selfId = container.userId()
+        val recipient = payload.optLong("recipient_id", 0L).takeIf { it > 0L } ?: selfId
         if (dao.existsByServerId(serverId)) {
             // Already stored but possibly never ACKed (e.g. a failed ACK while
             // the app was frozen). Acknowledge now that we are processing it.
-            if (!ackPending.contains(serverId)) sendDeliveryAcks(listOf(serverId))
+            if (sender != selfId && !ackPending.contains(serverId)) sendDeliveryAcks(listOf(serverId))
             return@withContext
         }
 
-        try {
-            val text = signal.decrypt(sender, B64.decode(ciphertext)) ?: run {
-                Log.w(TAG, "push decrypt returned null for $serverId; not ACKing")
-                return@withContext
-            }
-            dao.insert(
-                ChatMessageEntity(
-                    serverId = serverId,
-                    clientId = payload.optString("client_message_id"),
-                    peerId = sender,
-                    body = text,
-                    outgoing = false,
-                    timestamp = payload.optLong("timestamp", System.currentTimeMillis() / 1000),
-                    status = STATUS_DELIVERED,
-                    replyToServerId = if (payload.isNull("reply_to_id")) {
-                        null
-                    } else {
-                        payload.optLong("reply_to_id").takeIf { it > 0L }
+        // Persist through the same path as REST sync. Decrypting here and NOT
+        // storing used to consume the message key and then make the later REST
+        // fetch fail as a duplicate, permanently losing the message (and
+        // stalling the sync cursor behind it).
+        val senderSignalDeviceId = payload.optInt("sender_signal_device_id", 1)
+            .takeIf { it > 0 } ?: 1
+        val stored = storeRemote(
+            serverId = serverId,
+            senderId = sender,
+            recipientId = recipient,
+            ciphertext = ciphertext,
+            clientMessageId = payload.optString("client_message_id"),
+            timestamp = payload.optLong("timestamp", System.currentTimeMillis() / 1000),
+            replyToId = if (payload.has("reply_to_id") && !payload.isNull("reply_to_id")) {
+                payload.getLong("reply_to_id")
+            } else {
+                null
+            },
+            attachmentId = if (payload.has("attachment_id") && !payload.isNull("attachment_id")) {
+                payload.getLong("attachment_id").takeIf { it > 0L }
+            } else {
+                null
+            },
+            senderSignalDeviceId = senderSignalDeviceId
+        )
+        if (stored) {
+            val incoming = sender != selfId
+            if (incoming) sendDeliveryAcks(listOf(serverId))
+            if (!incoming) return@withContext
+            // The WebSocket path used to store silently, which meant a message
+            // arriving while the app was alive-but-backgrounded produced no
+            // notification (FCM is suppressed while the socket is connected).
+            // Post one here unless the user is already reading that conversation.
+            if (!container.isConversationActive(sender)) {
+                runCatching {
+                    val row = dao.findByServerId(serverId)
+                    // A message that is already marked read locally must not
+                    // alert again if a slow socket frame arrives after sync.
+                    if (row?.readAt == null) {
+                        val preview = row
+                            ?.let { com.nanu.chat.signalpoc.data.AttachmentEnvelope.preview(it.body) }
+                            ?.takeIf { it.isNotBlank() }
+                        val fallback = preview == null
+                        val name = container.peerName(sender) ?: "User $sender"
+                        com.nanu.chat.signalpoc.fcm.MessageNotifier.showMessage(
+                            context = container.context,
+                            peerId = sender,
+                            senderName = name,
+                            body = preview ?: "New message",
+                            messageId = serverId,
+                            isFallback = fallback
+                        )
                     }
-                )
-            )
-            // Only now that the row is durable do we acknowledge receipt.
-            sendDeliveryAcks(listOf(serverId))
-        } catch (e: Exception) {
-            Log.w(TAG, "push decrypt failed for $serverId", e)
+                }.onFailure { Log.w(TAG, "websocket notification failed for $serverId", it) }
+            } else {
+                // The conversation is on screen: raise its seen floor so a
+                // later push/retry for this same id cannot post a banner.
+                runCatching {
+                    com.nanu.chat.signalpoc.fcm.MessageNotifier.markSeen(
+                        container.context,
+                        sender,
+                        serverId
+                    )
+                }
+            }
         }
     }
 
@@ -658,6 +1860,61 @@ class ChatRepository(private val container: AppContainer) {
         ids.forEach { dao.markDeletedForEveryone(it, deletedAt) }
     }
 
+    /**
+     * Applies a message_reaction_added frame.
+     */
+    private suspend fun applyReactionAdded(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val messageId = payload.optLong("message_id", 0L)
+        val emoji = payload.optString("emoji", "")
+        val userId = payload.optLong("user_id", 0L)
+        val added = payload.optBoolean("added", true)
+        if (messageId == 0L || emoji.isEmpty() || userId == 0L) return@withContext
+        val withoutTheirs = dao.findByServerId(messageId)?.reactions.orEmpty()
+            .filter { it.userId != userId }
+        writeReactions(
+            messageId,
+            if (added) withoutTheirs + Reaction(emoji, userId) else withoutTheirs
+        )
+    }
+
+    /**
+     * Applies a message_reaction_removed frame.
+     */
+    private suspend fun applyReactionRemoved(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val messageId = payload.optLong("message_id", 0L)
+        val userId = payload.optLong("user_id", 0L)
+        if (messageId == 0L || userId == 0L) return@withContext
+        writeReactions(
+            messageId,
+            dao.findByServerId(messageId)?.reactions.orEmpty()
+                .filter { it.userId != userId }
+        )
+    }
+
+    /**
+     * Applies a message_edited frame. The new ciphertext is decrypted with the
+     * Signal session before it is written back to the row.
+     */
+    private suspend fun applyEdited(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val messageId = payload.optLong("message_id", 0L)
+        val ciphertext = payload.optString("ciphertext", "")
+        val editedAt = payload.optLong("edited_at", 0L)
+        if (messageId == 0L || ciphertext.isEmpty() || editedAt == 0L) return@withContext
+        val existing = dao.findByServerId(messageId) ?: return@withContext
+        val senderId = payload.optLong("sender_id", existing.peerId)
+        val selfId = container.userId()
+        val decryptName = if (senderId == selfId) selfId else existing.peerId
+        val senderSignalDeviceId = payload.optInt("sender_signal_device_id", 1)
+            .takeIf { it > 0 } ?: 1
+        val text = try {
+            signal.decrypt(decryptName, senderSignalDeviceId, B64.decode(ciphertext))
+        } catch (e: Exception) {
+            Log.w(TAG, "edit decrypt failed for $messageId", e)
+            null
+        } ?: return@withContext
+        dao.updateEdited(messageId, text, editedAt, existing.body)
+    }
+
     // ---------------------------------------------------------------------
     // Shared helpers
     // ---------------------------------------------------------------------
@@ -677,18 +1934,42 @@ class ChatRepository(private val container: AppContainer) {
         deliveredAt: Long? = null,
         readAt: Long? = null,
         replyToId: Long? = null,
-        deletedAt: Long? = null
+        deletedAt: Long? = null,
+        attachmentId: Long? = null,
+        reactions: List<String> = emptyList(),
+        authoritativeReactions: Boolean = false,
+        senderSignalDeviceId: Int = 1,
+        isHistory: Boolean = false
     ): Boolean {
-        val outgoing = senderId == container.userId()
+        val selfId = container.userId()
+        val outgoing = senderId == selfId
 
         if (dao.existsByServerId(serverId)) {
-            // Row known — repair state that changed while this process was dead
+            // Row known - repair state that changed while this process was dead
             // or disconnected (WS frames are missed in that window).
             if (deletedAt != null) {
                 dao.markDeletedForEveryone(serverId, deletedAt)
             }
             if (replyToId != null) {
                 dao.setReplyToIfNull(serverId, replyToId)
+            }
+            // Reactions are server-authoritative: apply the full set so a
+            // reaction made on the other device (or while offline) appears.
+            // The payload carries emoji only, so ids we already learned from
+            // a realtime frame are preserved; unknown ones become anonymous.
+            if (authoritativeReactions) {
+                val known = dao.findByServerId(serverId)?.reactions.orEmpty()
+                    .filter { it.userId != 0L }
+                    .associateBy { it.emoji }
+                val merged = reactions.distinct().map { emoji ->
+                    known[emoji] ?: Reaction(emoji, 0L)
+                }
+                dao.setReactions(
+                    serverId,
+                    JSONObject().put("reactions", JSONArray(merged.map {
+                        JSONObject().put("emoji", it.emoji).put("user_id", it.userId)
+                    })).toString()
+                )
             }
             if (outgoing) {
                 if (deliveredAt != null) {
@@ -706,9 +1987,27 @@ class ChatRepository(private val container: AppContainer) {
         if (deletedAt != null) return false
 
         val peerId = if (outgoing) recipientId else senderId
+        // A synced outgoing message from another linked device is encrypted
+        // from our own account (sender == self) to this device. Backfilled
+        // history is always encrypted by another own installation, even when
+        // the original message came from a peer.
+        val decryptName = if (isHistory || outgoing) selfId else peerId
 
         val text = try {
-            signal.decrypt(peerId, B64.decode(ciphertext))
+            signal.decrypt(decryptName, senderSignalDeviceId, B64.decode(ciphertext))
+        } catch (e: org.signal.libsignal.protocol.InvalidVersionException) {
+            // Ciphertext version mismatch (e.g., version 6 vs expected).
+            // The ciphertext format is incompatible; session reset won't fix this.
+            // Skip this message so the cursor advances.
+            Log.w(TAG, "sync decrypt version mismatch for $serverId (peer $peerId), skipping message")
+            signal.resetSession(decryptName, senderSignalDeviceId)
+            null
+        } catch (e: org.signal.libsignal.protocol.NoSessionException) {
+            // No session exists - drop local state so next send re-establishes.
+            // Cannot decrypt this message; skip it so cursor advances.
+            Log.w(TAG, "sync decrypt no session for $serverId (peer $peerId), resetting session")
+            signal.resetSession(decryptName, senderSignalDeviceId)
+            null
         } catch (e: Exception) {
             Log.e(TAG, "sync decrypt failed for $serverId", e)
             null
@@ -726,10 +2025,13 @@ class ChatRepository(private val container: AppContainer) {
                 body = text,
                 outgoing = outgoing,
                 timestamp = timestamp,
-                status = if (outgoing) STATUS_SENT else STATUS_DELIVERED,
-                deliveredAt = if (outgoing) deliveredAt else null,
-                readAt = if (outgoing) readAt else null,
-                replyToServerId = replyToId
+                status = if (outgoing && deliveredAt != null) STATUS_DELIVERED
+                else if (outgoing) STATUS_SENT else STATUS_DELIVERED,
+                deliveredAt = if (outgoing) deliveredAt else if (isHistory) timestamp else null,
+                readAt = if (outgoing) readAt else if (isHistory) (readAt ?: timestamp) else null,
+                replyToServerId = replyToId,
+                attachmentId = attachmentId,
+                reactions = reactions.distinct().map { Reaction(it, 0L) }.ifEmpty { null }
             )
         )
         return true
@@ -739,6 +2041,15 @@ class ChatRepository(private val container: AppContainer) {
         private const val TAG = "ChatRepository"
         private const val PAGE_SIZE = 100
 
+        /** Minimum gap between implicit history sweeps on resume. */
+        private const val HISTORY_SWEEP_COOLDOWN_MS = 30_000L
+
+        /** Upper bound on pages in one history sweep/backfill pass. */
+        private const val MAX_HISTORY_PAGES = 500
+
+        /** IDs requested per history-needed page (server max 200). */
+        private const val HISTORY_BACKFILL_PAGE = 200
+
         /**
          * How many recent messages the delivery-status sweep re-reads. Small
          * enough to stay cheap; enough to cover realistic offline gaps.
@@ -746,14 +2057,37 @@ class ChatRepository(private val container: AppContainer) {
         private const val STATUS_SWEEP_LIMIT = 50
 
         /**
+         * Window in which a second catch-up request (process start, ViewModel
+         * init, first resume) is folded into the one already running or just
+         * finished instead of repeating the same network round trips.
+         */
+        private const val COLD_START_WINDOW_MS = 3_000L
+
+        /**
          * A typing indicator is refreshed by the sender every 5 s. If the
          * refresh stops (sender killed the app, network died), the indicator
          * must disappear on its own.
          */
-        private const val TYPING_TIMEOUT_MS = 8_000L
+        private const val TYPING_TIMEOUT_MS = 5_000L
+
+        /** Refresh cadence of the sender's typing loop. */
+        private const val TYPING_REFRESH_MS = 5_000L
+
+        /**
+         * Hard cap on the sender's typing loop (5 minutes). A normal typist is
+         * stopped by the idle timer long before this; the cap only bounds a
+         * loop whose cancellation was lost.
+         */
+        private const val MAX_TYPING_REFRESHES = 60
 
         /** Must stay well under the server's 90 s stale-presence window. */
         private const val HEARTBEAT_INTERVAL_MS = 30_000L
+
+        /**
+         * How often a peer's identity is compared with the server. Cheap, but
+         * there is no reason to re-check on every resume.
+         */
+        private const val IDENTITY_CHECK_TTL_MS = 5 * 60 * 1000L
 
         const val STATUS_PENDING = "pending"
         const val STATUS_SENT = "sent"

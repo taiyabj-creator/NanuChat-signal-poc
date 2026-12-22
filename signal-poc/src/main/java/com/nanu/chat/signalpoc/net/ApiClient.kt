@@ -1,18 +1,25 @@
 package com.nanu.chat.signalpoc.net
 
 import android.content.SharedPreferences
+import android.os.Build
 import android.util.Base64
 import com.nanu.chat.signalpoc.BuildConfig
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+private val OCTET_MEDIA = "application/octet-stream".toMediaType()
 
 private fun JSONObject.toRequestBody(): okhttp3.RequestBody = this.toString().toRequestBody(JSON_MEDIA)
 
@@ -44,6 +51,43 @@ data class BundleDto(
     val oneTimePreKey: PublicKeyDto?
 )
 
+/** One active peer device returned by GET /users/{id}/devices. */
+data class UserDeviceDto(
+    val deviceId: String,
+    val signalDeviceId: Int
+)
+
+/** One target device ciphertext in a multi-device send/edit. */
+data class OutgoingEnvelope(
+    val userId: Long,
+    val deviceId: String,
+    val signalDeviceId: Int,
+    val ciphertextB64: String
+)
+
+/** One linked installation of the signed-in account from GET /devices. */
+data class DeviceInfo(
+    val deviceId: String,
+    val signalDeviceId: Int,
+    val deviceName: String,
+    val current: Boolean,
+    val online: Boolean,
+    val createdAt: Long,
+    val lastLoginAt: Long?,
+    val lastSeenAt: Long?
+)
+
+/** Lightweight peer device identity used to detect reinstall per device. */
+data class DeviceIdentityDto(
+    val deviceId: String,
+    val signalDeviceId: Int,
+    val identityKey: String,
+    val registrationId: Int
+)
+
+/** Lightweight peer identity used to detect a reinstall without claiming a prekey. */
+data class IdentityDto(val identityKey: String, val registrationId: Int)
+
 data class SentMessage(val id: Long, val timestamp: Long)
 
 data class MessageDto(
@@ -60,14 +104,46 @@ data class MessageDto(
     /** Server ID of the quoted message when this message is a reply. */
     val replyToId: Long? = null,
     /** Non-null once the sender deleted this message for everyone. */
-    val deletedAt: Long? = null
+    val deletedAt: Long? = null,
+    /** Server attachment row for an `attachment` message. */
+    val attachmentId: Long? = null,
+    /** Distinct emoji reactions returned by the server on sync. */
+    val reactions: List<String> = emptyList(),
+    /** Installation that sent the returned ciphertext. */
+    val senderDeviceId: String = "",
+    /** libsignal device number of the sender, used for the session address. */
+    val senderSignalDeviceId: Int = 1,
+    /** True when this ciphertext was backfilled by another own device. */
+    val isHistory: Boolean = false
 )
 
 data class MessagesPage(val messages: List<MessageDto>, val hasMore: Boolean)
 
+/** Message IDs still needing a history envelope for a linked device. */
+data class HistoryNeededPage(val messageIds: List<Long>, val hasMore: Boolean)
+
+/** One backfilled ciphertext for a linked device. */
+data class HistoryEnvelope(val messageId: Long, val ciphertextB64: String)
+
 data class MessageDeletion(val id: Long, val deletedAt: Long)
 
 data class DeletionsPage(val deletions: List<MessageDeletion>, val now: Long)
+
+data class Reaction(val emoji: String, val userId: Long, val timestamp: Long)
+
+data class ReactionsPage(val reactions: List<Reaction>, val messageId: Long)
+
+data class ReactionResponse(val messageId: Long, val reaction: Reaction)
+
+/** One server-side encrypted backup, as listed by GET /backup/list. */
+data class BackupInfo(
+    val backupId: String,
+    val size: Long,
+    val timestamp: Long,
+    val deviceId: String,
+    val version: Int,
+    val encrypted: Boolean
+)
 
 /**
  * Thin JSON client for the NanuChat REST API.
@@ -83,6 +159,19 @@ class ApiClient(private val prefs: SharedPreferences) {
         .writeTimeout(30, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
         .build()
+
+    /**
+     * Uploads and downloads can carry multi-gigabyte attachments, so socket
+     * reads/writes get a generous per-operation timeout while regular JSON
+     * calls stay on the tight 30s client above.
+     */
+    private val transferHttp = http.newBuilder()
+        .readTimeout(1, TimeUnit.HOURS)
+        .writeTimeout(1, TimeUnit.HOURS)
+        .build()
+
+    /** Serializes token rotation; see [refresh]. */
+    private val refreshLock = Any()
 
     var baseUrl: String
         get() = prefs.getString(KEY_SERVER, DEFAULT_SERVER) ?: DEFAULT_SERVER
@@ -107,6 +196,7 @@ class ApiClient(private val prefs: SharedPreferences) {
             .put("username", username)
             .put("password", password)
             .put("device_id", deviceId)
+            .put("device_name", (Build.MODEL ?: "Android device").take(64))
         if (fcmToken.isNotBlank()) {
             body.put("fcm_token", fcmToken)
         }
@@ -116,11 +206,49 @@ class ApiClient(private val prefs: SharedPreferences) {
             authenticated = false
         ) ?: throw ApiException(500, "SERVER_ERROR", "Empty login response")
 
+        val signalDeviceId = response.optInt("signal_device_id", 0)
+        if (signalDeviceId > 0) {
+            val previous = prefs.getInt(KEY_SIGNAL_DEVICE_ID, 0)
+            prefs.edit()
+                .putInt(KEY_SIGNAL_DEVICE_ID, signalDeviceId)
+                .putBoolean(KEY_SIGNAL_DEVICE_RESET, previous != 0 && previous != signalDeviceId)
+                .apply()
+        }
         storeTokens(
             response.getString("access_token"),
             response.getString("refresh_token")
         )
         return me()
+    }
+
+    /** True once when this login changed this installation's libsignal id. */
+    fun consumeSignalDeviceIdChange(): Boolean {
+        val changed = prefs.getBoolean(KEY_SIGNAL_DEVICE_RESET, false)
+        if (changed) prefs.edit().remove(KEY_SIGNAL_DEVICE_RESET).apply()
+        return changed
+    }
+
+    /**
+     * Best-effort server logout that unlinks this installation (freeing its
+     * slot under the 3-device limit) and revokes its sessions. The network call
+     * runs in the background so sign-out stays instant even when offline.
+     */
+    fun logout() {
+        val token = accessToken
+        val url = runCatching { endpoint("/auth/logout") }.getOrNull()
+        if (!token.isNullOrBlank() && url != null) {
+            Thread {
+                runCatching {
+                    val request = Request.Builder()
+                        .url(url)
+                        .header("Authorization", "Bearer $token")
+                        .post(JSONObject().toRequestBody())
+                        .build()
+                    http.newCall(request).execute().close()
+                }
+            }.apply { isDaemon = true }.start()
+        }
+        clearTokens()
     }
 
     fun me(): Me {
@@ -153,45 +281,73 @@ class ApiClient(private val prefs: SharedPreferences) {
     // Key publication
     // ---------------------------------------------------------------------
 
-    fun uploadIdentityKey(publicKeyB64: String, registrationId: Int) {
+    fun uploadIdentityKey(publicKeyB64: String, registrationId: Int, deviceId: String) {
         val body = JSONObject()
             .put("public_key", publicKeyB64)
             .put("registration_id", registrationId)
+            .put("device_id", deviceId)
         execute(post("/keys/identity", body), authenticated = true)
     }
 
-    fun uploadSignedPreKey(keyId: Int, publicKeyB64: String, signatureB64: String) {
+    fun uploadSignedPreKey(keyId: Int, publicKeyB64: String, signatureB64: String, deviceId: String = "") {
         val body = JSONObject()
             .put("key_id", keyId)
             .put("public_key", publicKeyB64)
             .put("signature", signatureB64)
+        if (deviceId.isNotBlank()) body.put("device_id", deviceId)
         execute(post("/keys/signed-prekey", body), authenticated = true)
     }
 
-    fun uploadKyberPreKey(keyId: Int, publicKeyB64: String, signatureB64: String) {
+    fun uploadKyberPreKey(keyId: Int, publicKeyB64: String, signatureB64: String, deviceId: String = "") {
         val body = JSONObject()
             .put("key_id", keyId)
             .put("public_key", publicKeyB64)
             .put("signature", signatureB64)
+        if (deviceId.isNotBlank()) body.put("device_id", deviceId)
         execute(post("/keys/kyber-prekey", body), authenticated = true)
     }
 
-    fun uploadPreKeys(keys: List<Pair<Int, String>>) {
+    fun uploadPreKeys(keys: List<Pair<Int, String>>, deviceId: String = "") {
         val array = JSONArray()
         keys.forEach { (id, key) ->
             array.put(JSONObject().put("key_id", id).put("public_key", key))
         }
-        execute(post("/keys/prekeys", JSONObject().put("prekeys", array)), authenticated = true)
+        val body = JSONObject().put("prekeys", array)
+        if (deviceId.isNotBlank()) body.put("device_id", deviceId)
+        execute(post("/keys/prekeys", body), authenticated = true)
     }
 
-    fun getBundle(userId: Long): BundleDto {
-        val json = execute(get("/users/$userId/keys"), authenticated = true)
-            ?: throw ApiException(500, "SERVER_ERROR", "Empty bundle response")
+    /**
+     * Reads a peer's current identity key without claiming a one-time prekey.
+     *
+     * Used to notice that a contact reinstalled: their identity changes and the
+     * local session must be dropped so the next send re-establishes it.
+     */
+    fun fetchIdentity(userId: Long): IdentityDto? {
+        val json = execute(get("/users/$userId/identity"), authenticated = true) ?: return null
+        return IdentityDto(
+            identityKey = json.getString("identity_key"),
+            registrationId = json.getInt("registration_id")
+        )
+    }
 
+    fun getBundle(userId: Long): BundleDto = parseBundle(
+        execute(get("/users/$userId/keys"), authenticated = true)
+            ?: throw ApiException(500, "SERVER_ERROR", "Empty bundle response")
+    )
+
+    /** Fetches one specific peer device bundle, claiming its one-time prekey. */
+    fun getBundleForDevice(userId: Long, deviceIdString: String): BundleDto {
+        val encoded = URLEncoder.encode(deviceIdString, "UTF-8")
+        val json = execute(get("/users/$userId/keys?device_id=$encoded"), authenticated = true)
+            ?: throw ApiException(500, "SERVER_ERROR", "Empty bundle response")
+        return parseBundle(json)
+    }
+
+    private fun parseBundle(json: JSONObject): BundleDto {
         val signed = json.getJSONObject("signed_prekey")
         val kyber = json.getJSONObject("kyber_prekey")
         val oneTime = json.optJSONObject("one_time_prekey")
-
         return BundleDto(
             registrationId = json.getInt("registration_id"),
             deviceId = json.optInt("device_id", 1),
@@ -212,6 +368,72 @@ class ApiClient(private val prefs: SharedPreferences) {
         )
     }
 
+    /** Active devices of a peer that have published identity keys. */
+    fun getUserDevices(userId: Long): List<UserDeviceDto> {
+        val json = execute(get("/users/$userId/devices"), authenticated = true) ?: return emptyList()
+        val array = json.optJSONArray("devices") ?: return emptyList()
+        return (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val deviceId = item.optString("device_id", "")
+            val signalId = item.optInt("signal_device_id", 0)
+            if (deviceId.isBlank() || signalId <= 0) return@mapNotNull null
+            UserDeviceDto(deviceId, signalId)
+        }
+    }
+
+    /** Per-device identity keys of a peer for reinstall detection. */
+    fun fetchIdentities(userId: Long): List<DeviceIdentityDto> {
+        val json = execute(get("/users/$userId/identity/all"), authenticated = true) ?: return emptyList()
+        val array = json.optJSONArray("devices") ?: return emptyList()
+        return (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val deviceId = item.optString("device_id", "")
+            val signalId = item.optInt("signal_device_id", 0)
+            val key = item.optString("identity_key", "")
+            if (signalId <= 0 || key.isBlank()) return@mapNotNull null
+            DeviceIdentityDto(
+                deviceId = deviceId,
+                signalDeviceId = signalId,
+                identityKey = key,
+                registrationId = item.optInt("registration_id", 0)
+            )
+        }
+    }
+
+    /** Refreshes this installation's display name (device model). */
+    fun updateDeviceName(name: String = (Build.MODEL ?: "Android device").take(64)) {
+        execute(
+            patch("/devices/me", JSONObject().put("device_name", name)),
+            authenticated = true
+        )
+    }
+
+    /** Linked installations of the signed-in account. */
+    fun listDevices(): List<DeviceInfo> {
+        val json = execute(get("/devices"), authenticated = true) ?: return emptyList()
+        val array = json.optJSONArray("devices") ?: return emptyList()
+        return (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val deviceId = item.optString("device_id", "")
+            if (deviceId.isBlank()) return@mapNotNull null
+            DeviceInfo(
+                deviceId = deviceId,
+                signalDeviceId = item.optInt("signal_device_id", 0),
+                deviceName = item.optString("device_name", "Android device"),
+                current = item.optBoolean("current", false),
+                online = item.optBoolean("online", false),
+                createdAt = item.optLong("created_at", 0L),
+                lastLoginAt = if (item.isNull("last_login_at")) null else item.optLong("last_login_at"),
+                lastSeenAt = if (item.isNull("last_seen_at")) null else item.optLong("last_seen_at")
+            )
+        }
+    }
+
+    /** Unlinks one linked installation (revokes its sessions and keys). */
+    fun removeDevice(deviceId: String) {
+        execute(delete("/devices", JSONObject().put("device_id", deviceId)), authenticated = true)
+    }
+
     // ---------------------------------------------------------------------
     // Messages
     // ---------------------------------------------------------------------
@@ -220,24 +442,141 @@ class ApiClient(private val prefs: SharedPreferences) {
         recipientId: Long,
         ciphertextB64: String,
         clientMessageId: String,
-        replyToId: Long? = null
+        replyToId: Long? = null,
+        messageType: String = "text",
+        attachmentId: Long? = null,
+        mediaKind: String? = null,
+        envelopes: List<OutgoingEnvelope> = emptyList()
     ): SentMessage {
         val body = JSONObject()
             .put("recipient_id", recipientId)
             .put("ciphertext", ciphertextB64)
             .put("client_message_id", clientMessageId)
-            .put("message_type", "text")
+            .put("message_type", messageType)
         if (replyToId != null) body.put("reply_to_id", replyToId)
+        if (attachmentId != null) body.put("attachment_id", attachmentId)
+        // Coarse label ("photo", "voice", "sticker"…) so the recipient's push can
+        // name the medium. Content stays inside the encrypted body.
+        if (mediaKind != null) body.put("media_kind", mediaKind)
+        if (envelopes.isNotEmpty()) body.put("envelopes", envelopesJson(envelopes))
         val json = execute(post("/messages", body), authenticated = true)
             ?: throw ApiException(500, "SERVER_ERROR", "Empty send response")
         return SentMessage(json.getLong("id"), json.getLong("timestamp"))
     }
 
-    fun listMessages(afterId: Long, limit: Int = 100, latest: Boolean = false): MessagesPage {
-        val path = if (latest) {
-            "/messages?latest=true&limit=$limit"
-        } else {
-            "/messages?after_id=$afterId&limit=$limit"
+    private fun envelopesJson(envelopes: List<OutgoingEnvelope>): JSONArray {
+        val array = JSONArray()
+        envelopes.forEach { env ->
+            array.put(
+                JSONObject()
+                    .put("user_id", env.userId)
+                    .put("device_id", env.deviceId)
+                    .put("ciphertext", env.ciphertextB64)
+            )
+        }
+        return array
+    }
+
+    // ---------------------------------------------------------------------
+    // Attachments
+    // ---------------------------------------------------------------------
+
+    /**
+     * Uploads an already-encrypted attachment body.
+     *
+     * The server stores the bytes verbatim (it never sees plaintext) and
+     * returns the row id that a later `attachment` message references.
+     */
+    fun uploadAttachment(payload: ByteArray): Long =
+        uploadAttachment(payload.toRequestBody(OCTET_MEDIA))
+
+    /** Streams a sealed payload file straight from disk, for large files. */
+    fun uploadAttachment(file: File): Long =
+        uploadAttachment(file.asRequestBody(OCTET_MEDIA))
+
+    private fun uploadAttachment(body: RequestBody): Long {
+        val request = Request.Builder()
+            .url(endpoint("/attachments/upload"))
+            .post(body)
+        val json = execute(request, authenticated = true, transport = transferHttp)
+            ?: throw ApiException(500, "SERVER_ERROR", "Empty upload response")
+        return json.getLong("attachment_id")
+    }
+
+    /** Downloads the encrypted attachment body for [attachmentId]. */
+    fun downloadAttachment(attachmentId: Long): ByteArray {
+        repeat(2) { attempt ->
+            val token = accessToken ?: throw ApiException(401, "UNAUTHORIZED", "Not signed in")
+            val request = Request.Builder()
+                .url(endpoint("/attachments/$attachmentId/download"))
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+
+            http.newCall(request).execute().use { response ->
+                if (response.code == 401 && attempt == 0 && refresh(token)) {
+                    return@repeat
+                }
+                if (!response.isSuccessful) {
+                    throw parseError(response.code, response.body?.string().orEmpty())
+                }
+                return response.body?.bytes()
+                    ?: throw ApiException(500, "SERVER_ERROR", "Empty attachment body")
+            }
+        }
+        throw ApiException(401, "UNAUTHORIZED", "Not signed in")
+    }
+
+    /**
+     * Streams an encrypted attachment into [destination] without buffering it
+     * in memory, so multi-gigabyte downloads do not exhaust the app heap.
+     */
+    fun downloadAttachmentToFile(attachmentId: Long, destination: File): File {
+        repeat(2) { attempt ->
+            val token = accessToken ?: throw ApiException(401, "UNAUTHORIZED", "Not signed in")
+            val request = Request.Builder()
+                .url(endpoint("/attachments/$attachmentId/download"))
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+
+            destination.delete()
+            try {
+                transferHttp.newCall(request).execute().use { response ->
+                    if (response.code == 401 && attempt == 0 && refresh(token)) {
+                        return@repeat
+                    }
+                    if (!response.isSuccessful) {
+                        throw parseError(response.code, response.body?.string().orEmpty())
+                    }
+                    val body = response.body
+                        ?: throw ApiException(500, "SERVER_ERROR", "Empty attachment body")
+                    destination.parentFile?.mkdirs()
+                    body.byteStream().use { input ->
+                        destination.outputStream().use { output ->
+                            input.copyTo(output, 64 * 1024)
+                        }
+                    }
+                    return destination
+                }
+            } catch (e: Exception) {
+                destination.delete()
+                throw e
+            }
+        }
+        throw ApiException(401, "UNAUTHORIZED", "Not signed in")
+    }
+
+    fun listMessages(
+        afterId: Long,
+        limit: Int = 100,
+        latest: Boolean = false,
+        historyOnly: Boolean = false
+    ): MessagesPage {
+        val path = when {
+            historyOnly -> "/messages?history_only=true&after_id=$afterId&limit=$limit"
+            latest -> "/messages?latest=true&limit=$limit"
+            else -> "/messages?after_id=$afterId&limit=$limit"
         }
         val json = execute(get(path), authenticated = true)
             ?: return MessagesPage(emptyList(), false)
@@ -255,10 +594,62 @@ class ApiClient(private val prefs: SharedPreferences) {
                 deliveredAt = if (item.isNull("delivered_at")) null else item.optLong("delivered_at"),
                 readAt = if (item.isNull("read_at")) null else item.optLong("read_at"),
                 replyToId = if (item.isNull("reply_to_id")) null else item.optLong("reply_to_id"),
-                deletedAt = if (item.isNull("deleted_at")) null else item.optLong("deleted_at")
+                deletedAt = if (item.isNull("deleted_at")) null else item.optLong("deleted_at"),
+                attachmentId = if (item.isNull("attachment_id")) {
+                    null
+                } else {
+                    item.optLong("attachment_id").takeIf { it > 0L }
+                },
+                reactions = item.optJSONArray("reactions")?.let { array ->
+                    (0 until array.length()).mapNotNull { index ->
+                        array.optString(index).takeIf { it.isNotBlank() }
+                    }
+                }.orEmpty(),
+                senderDeviceId = item.optString("sender_device_id", ""),
+                senderSignalDeviceId = item.optInt("sender_signal_device_id", 1).takeIf { it > 0 } ?: 1,
+                isHistory = item.optBoolean("is_history", false)
             )
         }
         return MessagesPage(messages, json.optBoolean("has_more", false))
+    }
+
+    /**
+     * Lists message IDs that still need a history envelope for the linked
+     * device [targetDeviceId], starting after [afterId].
+     */
+    fun historyNeeded(targetDeviceId: String, afterId: Long, limit: Int = 200): HistoryNeededPage {
+        val encoded = java.net.URLEncoder.encode(targetDeviceId, "UTF-8")
+        val json = execute(
+            get("/messages/history-needed?target_device_id=$encoded&after_id=$afterId&limit=$limit"),
+            authenticated = true
+        ) ?: return HistoryNeededPage(emptyList(), false)
+        val array = json.optJSONArray("message_ids") ?: JSONArray()
+        val ids = (0 until array.length()).mapNotNull { index ->
+            array.optLong(index, 0L).takeIf { it > 0L }
+        }
+        return HistoryNeededPage(ids, json.optBoolean("has_more", false))
+    }
+
+    /** Uploads history ciphertexts encrypted for a newly linked own device. */
+    fun uploadHistory(targetDeviceId: String, envelopes: List<HistoryEnvelope>): Int {
+        val array = JSONArray()
+        envelopes.forEach { env ->
+            array.put(
+                JSONObject()
+                    .put("message_id", env.messageId)
+                    .put("ciphertext", env.ciphertextB64)
+            )
+        }
+        val body = JSONObject()
+            .put("target_device_id", targetDeviceId)
+            .put("envelopes", array)
+        val json = execute(post("/messages/history", body), authenticated = true)
+        return json?.optInt("stored", 0) ?: 0
+    }
+
+    /** Asks the account's other linked devices to backfill history for this one. */
+    fun requestHistorySync() {
+        execute(post("/messages/history/request", JSONObject()), authenticated = true)
     }
 
     /**
@@ -289,6 +680,72 @@ class ApiClient(private val prefs: SharedPreferences) {
     }
 
     /**
+     * Edits a message the caller sent, within the server's edit window.
+     * Returns the edit timestamp; the ciphertext is re-encrypted for the peer.
+     */
+    fun editMessage(
+        messageId: Long,
+        ciphertextB64: String,
+        envelopes: List<OutgoingEnvelope> = emptyList()
+    ): Long {
+        val body = JSONObject().put("body", ciphertextB64)
+        if (envelopes.isNotEmpty()) body.put("envelopes", envelopesJson(envelopes))
+        val json = execute(patch("/messages/$messageId/edit", body), authenticated = true)
+            ?: throw ApiException(500, "SERVER_ERROR", "Empty edit response")
+        return json.optLong("edited_at", 0L)
+    }
+
+    // ---------------------------------------------------------------------
+    // Message Reactions
+    // ---------------------------------------------------------------------
+
+    /**
+     * Adds a reaction to a message.
+     */
+    fun addReaction(messageId: Long, emoji: String): ReactionResponse {
+        val body = JSONObject().put("emoji", emoji)
+        val json = execute(post("/messages/$messageId/reactions", body), authenticated = true)
+            ?: throw ApiException(500, "SERVER_ERROR", "Empty add reaction response")
+        return ReactionResponse(
+            messageId = json.getLong("message_id"),
+            reaction = Reaction(
+                emoji = json.getJSONObject("reaction").getString("emoji"),
+                userId = json.getJSONObject("reaction").getLong("user_id"),
+                timestamp = json.getJSONObject("reaction").getLong("timestamp")
+            )
+        )
+    }
+
+    /**
+     * Removes a reaction from a message.
+     */
+    fun removeReaction(messageId: Long, emoji: String) {
+        val body = JSONObject().put("emoji", emoji)
+        execute(delete("/messages/$messageId/reactions", body), authenticated = true)
+    }
+
+    /**
+     * Lists reactions on a message.
+     */
+    fun listReactions(messageId: Long): ReactionsPage {
+        val json = execute(get("/messages/$messageId/reactions"), authenticated = true)
+            ?: return ReactionsPage(emptyList(), messageId)
+        val array = json.optJSONArray("reactions") ?: JSONArray()
+        val reactions = (0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            Reaction(
+                emoji = item.getString("emoji"),
+                userId = item.getLong("user_id"),
+                timestamp = item.getLong("timestamp")
+            )
+        }
+        return ReactionsPage(reactions, messageId)
+    }
+
+    private fun delete(path: String, body: JSONObject) =
+        Request.Builder().url(endpoint(path)).delete(body.toRequestBody())
+
+    /**
      * Acknowledges that these messages were received, decrypted and stored
      * locally. Only valid for messages addressed to us; the server enforces
      * ownership and is idempotent, so replays are safe.
@@ -310,10 +767,144 @@ class ApiClient(private val prefs: SharedPreferences) {
     /**
      * Registers the FCM token with the backend so the server can send
      * data-only push notifications when the app is in the background.
+     *
+     * FCM calls `onNewToken` during first launch, before the user has entered
+     * a server URL, so this must not throw: building the URL would raise
+     * NO_SERVER and the token would never be registered. Returns false when
+     * registration was deferred; [AppContainer.syncDeviceToken] retries after
+     * sign-in and on every cold start.
      */
-    fun registerDeviceToken(fcmToken: String) {
+    fun registerDeviceToken(fcmToken: String): Boolean {
+        if (baseUrl.isBlank() || !hasSession()) {
+            return false
+        }
         val body = JSONObject().put("fcm_token", fcmToken)
         execute(post("/devices", body), authenticated = true)
+        return true
+    }
+
+    // ---------------------------------------------------------------------
+    // Encrypted conversation backups
+    // ---------------------------------------------------------------------
+
+    /**
+     * Uploads an already-encrypted backup file. The client encrypts before it
+     * ever reaches the network, so the server only stores opaque bytes.
+     */
+    fun uploadBackup(
+        file: File,
+        backupId: String,
+        deviceId: String,
+        timestamp: Long,
+        version: Int = 1
+    ): String {
+        val metadata = JSONObject()
+            .put("backup_id", backupId)
+            .put("device_id", deviceId)
+            .put("timestamp", timestamp)
+            .put("version", version)
+            .put("encrypted", true)
+
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("metadata", metadata.toString())
+            .addFormDataPart(
+                "backup",
+                file.name,
+                file.asRequestBody("application/octet-stream".toMediaType())
+            )
+            .build()
+
+        val json = execute(
+            Request.Builder().url(endpoint("/backup/upload")).post(body),
+            authenticated = true
+        ) ?: throw ApiException(500, "SERVER_ERROR", "Empty backup upload response")
+        return json.optString("backup_id", backupId)
+    }
+
+    fun listBackups(): List<BackupInfo> {
+        val json = execute(get("/backup/list"), authenticated = true) ?: return emptyList()
+        val array = json.optJSONArray("backups") ?: JSONArray()
+        return (0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            BackupInfo(
+                backupId = item.getString("backup_id"),
+                size = item.optLong("size", 0L),
+                timestamp = item.optLong("timestamp", 0L),
+                deviceId = item.optString("device_id", ""),
+                version = item.optInt("version", 1),
+                encrypted = item.optBoolean("encrypted", true)
+            )
+        }
+    }
+
+    /** Downloads the raw (still encrypted) backup bytes. */
+    fun downloadBackup(backupId: String): ByteArray {
+        val request = Request.Builder()
+            .url(endpoint("/backup/download?backup_id=$backupId"))
+            .header("Authorization", "Bearer ${accessToken ?: throw ApiException(401, "UNAUTHORIZED", "Not signed in")}")
+            .get()
+            .build()
+
+        http.newCall(request).execute().use { response ->
+            val bytes = response.body?.bytes() ?: ByteArray(0)
+            if (!response.isSuccessful) {
+                throw parseError(response.code, String(bytes, Charsets.UTF_8))
+            }
+            return bytes
+        }
+    }
+
+    fun deleteBackup(backupId: String) {
+        execute(
+            Request.Builder().url(endpoint("/backup/$backupId")).delete(),
+            authenticated = true
+        )
+    }
+
+    // ---------------------------------------------------------------------
+    // Profile pictures
+    // ---------------------------------------------------------------------
+
+    /** Uploads an encoded JPEG/PNG/WebP profile picture for this account. */
+    fun uploadAvatar(bytes: ByteArray) {
+        val body = JSONObject().put("image_base64", B64.encode(bytes))
+        execute(post("/users/me/avatar", body), authenticated = true)
+    }
+
+    /** Removes this account's profile picture. */
+    fun deleteAvatar() {
+        execute(
+            Request.Builder().url(endpoint("/users/me/avatar")).delete(),
+            authenticated = true
+        )
+    }
+
+    /**
+     * Downloads a user's profile picture, or null when they have not set one.
+     *
+     * Raw image bytes do not fit [execute]'s JSON contract, so the 401 token
+     * refresh is handled explicitly here instead of reusing it.
+     */
+    fun fetchAvatar(userId: Long, allowRefresh: Boolean = true): ByteArray? {
+        val token = accessToken ?: return null
+        val request = Request.Builder()
+            .url(endpoint("/users/$userId/avatar"))
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+
+        http.newCall(request).execute().use { response ->
+            if (response.code == 401 && allowRefresh && refresh(token)) {
+                return fetchAvatar(userId, allowRefresh = false)
+            }
+            if (response.code == 404) return null
+            val bytes = response.body?.bytes() ?: ByteArray(0)
+            if (!response.isSuccessful) {
+                throw parseError(response.code, String(bytes, Charsets.UTF_8))
+            }
+            return bytes
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -344,7 +935,8 @@ class ApiClient(private val prefs: SharedPreferences) {
     private fun execute(
         builder: Request.Builder,
         authenticated: Boolean,
-        allowRefresh: Boolean = true
+        allowRefresh: Boolean = true,
+        transport: OkHttpClient = http
     ): JSONObject? {
         val token = if (authenticated) {
             accessToken ?: throw ApiException(401, "UNAUTHORIZED", "Not signed in")
@@ -355,11 +947,11 @@ class ApiClient(private val prefs: SharedPreferences) {
             builder.header("Authorization", "Bearer $token")
         }
 
-        http.newCall(builder.build()).execute().use { response ->
+        transport.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
 
-            if (response.code == 401 && authenticated && allowRefresh && refresh()) {
-                return execute(builder, authenticated, allowRefresh = false)
+            if (response.code == 401 && authenticated && allowRefresh && refresh(token)) {
+                return execute(builder, authenticated, allowRefresh = false, transport = transport)
             }
             if (!response.isSuccessful) {
                 throw parseError(response.code, text)
@@ -372,9 +964,30 @@ class ApiClient(private val prefs: SharedPreferences) {
     }
 
     /** Rotates the access token using the stored refresh token. */
-    fun refreshAccessToken(): Boolean = refresh()
+    fun refreshAccessToken(): Boolean = refresh(null)
 
-    private fun refresh(): Boolean {
+    /**
+     * Rotates the access token at most once across concurrent callers.
+     *
+     * The server rotates the refresh token on every use. Without this lock two
+     * requests that both hit a 401 would race: the first rotation succeeds, the
+     * second presents the now-stale refresh token, gets a 401 and clears a
+     * perfectly good session. Every later call then fails with "Not signed in"
+     * — which is what turns a send into a permanent "Not sent".
+     *
+     * [staleAccessToken] is the token the caller presented. If another thread
+     * already replaced it while this request was in flight, the caller only
+     * needs to retry with the current token.
+     *
+     * @return true when a usable access token is (now) stored.
+     */
+    private fun refresh(staleAccessToken: String?): Boolean = synchronized(refreshLock) {
+        val current = accessToken
+        if (staleAccessToken != null && current != null && current != staleAccessToken) {
+            // Another request rotated the tokens while this one was in flight.
+            return true
+        }
+
         val token = refreshToken ?: return false
         val body = JSONObject().put("refresh_token", token)
         val request = Request.Builder()
@@ -382,22 +995,26 @@ class ApiClient(private val prefs: SharedPreferences) {
             .post(body.toRequestBody())
             .build()
 
-        return try {
+        try {
             http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    clearTokens()
-                    false
-                } else {
-                    val json = JSONObject(response.body?.string().orEmpty())
-                    storeTokens(
-                        json.getString("access_token"),
-                        json.getString("refresh_token")
-                    )
-                    true
+                    // Only drop the session when this still is the token we
+                    // tried to use; a concurrent rotation may already have
+                    // installed a new pair.
+                    if (refreshToken == token) {
+                        clearTokens()
+                    }
+                    return false
                 }
+                val json = JSONObject(response.body?.string().orEmpty())
+                storeTokens(
+                    json.getString("access_token"),
+                    json.getString("refresh_token")
+                )
+                return true
             }
         } catch (e: Exception) {
-            false
+            return false
         }
     }
 
@@ -445,6 +1062,8 @@ class ApiClient(private val prefs: SharedPreferences) {
         const val KEY_SERVER = "server_url"
         const val KEY_ACCESS_TOKEN = "access_token"
         const val KEY_REFRESH_TOKEN = "refresh_token"
+        private const val KEY_SIGNAL_DEVICE_ID = "signal_device_id"
+        private const val KEY_SIGNAL_DEVICE_RESET = "signal_device_reset"
 
         // Flavour-specific: the dev flavours default to the adb-reverse
         // localhost server, the production flavour ships unset and requires the

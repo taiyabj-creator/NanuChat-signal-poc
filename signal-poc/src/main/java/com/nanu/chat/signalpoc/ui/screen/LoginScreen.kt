@@ -53,6 +53,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nanu.chat.signalpoc.BuildConfig
 import com.nanu.chat.signalpoc.ui.theme.Coral
 import com.nanu.chat.signalpoc.ui.theme.Mint
 import com.nanu.chat.signalpoc.ui.theme.MintInk
@@ -73,8 +74,10 @@ fun LoginScreen(
 
     var username by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
+    // For prod flavor, server URL is hardcoded - hide the field
+    val isProdFlavor = BuildConfig.FLAVOR == "prod"
     var server by rememberSaveable { mutableStateOf(viewModel.defaultServerUrl) }
-    var serverExpanded by rememberSaveable { mutableStateOf(false) }
+    var serverExpanded by rememberSaveable { mutableStateOf(!isProdFlavor) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
     val keyboard = LocalSoftwareKeyboardController.current
@@ -92,7 +95,7 @@ fun LoginScreen(
         when {
             username.isBlank() -> validationError = "Enter a username."
             password.isBlank() -> validationError = "Enter a password."
-            server.isBlank() -> validationError = "Enter a server URL."
+            !isProdFlavor && server.isBlank() -> validationError = "Enter a server URL."
             else -> viewModel.signIn(server.trim(), username.trim(), password)
         }
     }
@@ -185,7 +188,7 @@ fun LoginScreen(
                 keyboardActions = KeyboardActions(onDone = { submit() })
             )
 
-            if (serverExpanded) {
+            if (!isProdFlavor && serverExpanded) {
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = server,
@@ -250,13 +253,15 @@ fun LoginScreen(
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
-            TextButton(onClick = { serverExpanded = !serverExpanded }) {
-                Text(
-                    text = if (serverExpanded) "Hide server settings" else "Server settings",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MistMuted
-                )
+            if (!isProdFlavor) {
+                Spacer(Modifier.height(14.dp))
+                TextButton(onClick = { serverExpanded = !serverExpanded }) {
+                    Text(
+                        text = if (serverExpanded) "Hide server settings" else "Server settings",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MistMuted
+                    )
+                }
             }
 
             Spacer(Modifier.height(28.dp))

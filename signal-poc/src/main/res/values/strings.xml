@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">NanuChat</string>
+    <string name="reply_action_label">Reply</string>
 </resources>

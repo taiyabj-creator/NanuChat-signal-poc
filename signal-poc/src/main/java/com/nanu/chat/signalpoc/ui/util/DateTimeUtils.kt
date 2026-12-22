@@ -13,8 +13,19 @@ import java.util.Locale
 fun toEpochMillis(timestamp: Long): Long =
     if (timestamp < 10_000_000_000L) timestamp * 1000L else timestamp
 
-fun formatClock(timestamp: Long): String =
-    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(toEpochMillis(timestamp)))
+/**
+ * WhatsApp bubble / list clock: 12-hour with lower-case am/pm and the narrow
+ * no-break space WhatsApp inserts before the meridiem ("9:24\u202Fpm").
+ */
+fun formatClock(timestamp: Long): String {
+    val raw = SimpleDateFormat("h:mm a", Locale.getDefault())
+        .format(Date(toEpochMillis(timestamp)))
+    return raw
+        .replace(" AM", "\u202Fam")
+        .replace(" PM", "\u202Fpm")
+        .replace(" am", "\u202Fam")
+        .replace(" pm", "\u202Fpm")
+}
 
 /** Compact stamp for the conversation list. */
 fun formatConversationTime(timestamp: Long): String {
@@ -30,6 +41,23 @@ fun formatConversationTime(timestamp: Long): String {
         else -> SimpleDateFormat("dd/MM/yy", Locale.getDefault()).format(Date(millis))
     }
 }
+
+/**
+ * Receipt glyph for the chat list's last outgoing message.
+ *
+ * Mirrors the bubble ticks: pending is an open circle, sent is one tick, and a
+ * confirmed receipt from the peer's device is the double tick. Read state is
+ * only a colour change (the [WaTickRead] tint is applied by the caller), so the
+ * glyph itself stays identical whether or not the peer has opened it.
+ */
+fun listTickLabel(status: String, readAt: Long?, deliveredAt: Long?): String = when (status) {
+    "failed" -> "⚠"
+    "pending" -> "◌"
+    "delivered" -> "✓✓"
+    "sent" -> if (readAt != null || deliveredAt != null) "✓✓" else "✓"
+    else -> "✓"
+}
+
 
 /** Day header shown between messages. */
 fun formatDayHeader(timestamp: Long): String {

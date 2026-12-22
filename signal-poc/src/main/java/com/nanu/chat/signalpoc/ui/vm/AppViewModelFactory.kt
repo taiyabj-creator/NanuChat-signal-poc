@@ -12,6 +12,8 @@ class AppViewModelFactory(private val container: AppContainer) : ViewModelProvid
         modelClass.isAssignableFrom(LoginViewModel::class.java) -> LoginViewModel(container) as T
         modelClass.isAssignableFrom(ConversationsViewModel::class.java) ->
             ConversationsViewModel(container) as T
+        modelClass.isAssignableFrom(SettingsViewModel::class.java) ->
+            SettingsViewModel(container) as T
         else -> throw IllegalArgumentException("Unknown ViewModel: ${modelClass.name}")
     }
 }

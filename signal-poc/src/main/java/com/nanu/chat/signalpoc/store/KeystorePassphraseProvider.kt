@@ -87,6 +87,22 @@ class KeystorePassphraseProvider(context: Context) {
         return fresh
     }
 
+    /**
+     * Replaces the stored passphrase with one recovered from a backup.
+     *
+     * A restored SQLCipher database is encrypted with the passphrase that was
+     * active when the backup was taken. The backup bundle carries that raw
+     * passphrase, so importing it here lets the restored files open on this
+     * installation even though its Keystore key is new.
+     */
+    @Synchronized
+    fun importPassphrase(plain: ByteArray) {
+        require(plain.size == PASSPHRASE_SIZE) {
+            "Backup passphrase must be $PASSPHRASE_SIZE bytes, was ${plain.size}"
+        }
+        writeStoredBlob(wrap(plain))
+    }
+
     private fun wrap(plain: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, obtainWrappingKey())
@@ -114,13 +130,16 @@ class KeystorePassphraseProvider(context: Context) {
             ?.let { android.util.Base64.decode(it, android.util.Base64.NO_WRAP) }
 
     private fun writeStoredBlob(sealed: ByteArray) {
+        // Commit synchronously: a restore imports the passphrase at startup
+        // right before opening the swapped databases, and the caller may
+        // restart the process soon after. An async apply() could be lost.
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(
                 KEY_SEALED_PASSPHRASE,
                 android.util.Base64.encodeToString(sealed, android.util.Base64.NO_WRAP)
             )
-            .apply()
+            .commit()
     }
 
     companion object {

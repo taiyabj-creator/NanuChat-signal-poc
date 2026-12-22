@@ -1,0 +1,226 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+apply plugin: 'kotlin-kapt'
+apply plugin: 'com.google.devtools.ksp'
+apply plugin: 'com.google.gms.google-services'
+
+android {
+    namespace 'com.nanu.chat.signalpoc'
+    // Compose 1.7.x (BOM 2024.12.01) requires the API 35 platform metadata.
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.nanu.chat.signalpoc"
+        minSdk 23
+        targetSdk 34
+        // Version policy: every feature or bug fix must bump versionCode and
+        // versionName (minor for features, patch for fixes). See AGENTS.md.
+        versionCode 58
+        versionName "1.24.0"
+
+        // Only the arm64-v8a native libraries are needed for the target device;
+        // this keeps the debug APK small enough to install quickly.
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        // Giphy key for the GIF tab. Kept out of source control: put
+        //   giphy.api.key=<key>
+        // in local.properties (git-ignored) or pass -PnanuGiphyKey=<key>.
+        // With no key the GIF tab stays hidden instead of failing at runtime.
+        def giphyKey = ''
+        def localProps = new Properties()
+        def localPropsFile = rootProject.file('local.properties')
+        if (localPropsFile.exists()) {
+            localPropsFile.withInputStream { localProps.load(it) }
+            giphyKey = localProps.getProperty('giphy.api.key', '')
+        }
+        giphyKey = project.findProperty('nanuGiphyKey') ?: giphyKey
+        buildConfigField "String", "GIPHY_API_KEY", '"' + giphyKey + '"'
+    }
+
+    // The clone flavour doubles as the isolated test client. Both the server
+    // URL and the launcher label can be overridden at build time so tests can
+    // never accidentally point at production, e.g.
+    //
+    //   gradlew assembleCloneDebug \
+    //     -PnanuServerUrl=https://test.140-245-231-162.sslip.io/api/v1 \
+    //     -PnanuAppLabel="NanuChat Test"
+    //
+    // With no override it keeps the original local `adb reverse` defaults.
+    def cloneServerUrl = project.findProperty('nanuServerUrl') ?: 'http://127.0.0.1:8081/api/v1'
+    def cloneAppLabel = project.findProperty('nanuAppLabel') ?: 'NanuChat B'
+    // The Alice build can be pointed at the shared test server too, so a
+    // two-device demo does not depend on `adb reverse`.
+    def primaryServerUrl = project.findProperty('nanuPrimaryServerUrl') ?: 'http://127.0.0.1:8081/api/v1'
+
+    // Three installable variants:
+    // - primary (dev, Alice): applicationId "com.nanu.chat.signalpoc"
+    // - clone (dev/test, Bob): applicationId "com.nanu.chat.signalpoc.b"
+    // - prod (release):     applicationId "com.nanu.chat"
+    flavorDimensions 'install'
+    productFlavors {
+        primary {
+            dimension 'install'
+            manifestPlaceholders = [appLabel: "NanuChat"]
+            // Development default: reaches the host over `adb reverse`.
+            buildConfigField "String", "DEFAULT_SERVER_URL", '"' + primaryServerUrl + '"'
+        }
+        clone {
+            dimension 'install'
+            // applicationIdSuffix alone would yield com.nanu.chat.b, which has
+            // no client entry in google-services.json and breaks the FCM
+            // plugin. This id matches the registered Firebase app instead.
+            applicationId "com.nanu.chat.signalpoc"
+            applicationIdSuffix ".b"
+            manifestPlaceholders = [appLabel: cloneAppLabel]
+            buildConfigField "String", "DEFAULT_SERVER_URL", '"' + cloneServerUrl + '"'
+        }
+        prod {
+            dimension 'install'
+            applicationId "com.nanu.chat"
+            manifestPlaceholders = [appLabel: "NanuChat"]
+            // Production server URL - hardcoded so users don't need to enter it
+            buildConfigField "String", "DEFAULT_SERVER_URL", '"https://140-245-231-162.sslip.io/api/v1"'
+            // Target arm64-v8a only for production (both target devices confirmed)
+            ndk {
+                abiFilters 'arm64-v8a'
+            }
+        }
+    }
+
+    signingConfigs {
+        release {
+            storeFile file('../nanuchat-release.jks')
+            storePassword project.findProperty('RELEASE_STORE_PASSWORD') ?: ''
+            keyAlias 'nanuchat'
+            keyPassword project.findProperty('RELEASE_KEY_PASSWORD') ?: ''
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.release
+        }
+    }
+
+    packagingOptions {
+        // Remove libsignal testing harness (~78 MB arm64-v8a .so)
+        exclude 'lib/arm64-v8a/libsignal_jni_testing.so'
+        // Remove macOS desktop natives from libsignal-client JAR (~34 MB)
+        exclude 'libsignal_jni_aarch64.dylib'
+        exclude 'libsignal_jni_amd64.dylib'
+        exclude 'libsignal_jni_testing_aarch64.dylib'
+        exclude 'libsignal_jni_testing_amd64.dylib'
+        // Remove Windows desktop natives from libsignal-client JAR (~35 MB)
+        exclude 'signal_jni_amd64.dll'
+        exclude 'signal_jni_testing_amd64.dll'
+        // Remove unused acknowledgments
+        exclude 'assets/acknowledgments/libsignal-testing.md'
+        exclude 'assets/acknowledgments/libsignal.md'
+    }
+
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled = true
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+dependencies {
+    implementation 'org.signal:libsignal-android:0.86.5'
+
+    // Kotlin stdlib
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:2.1.0"
+
+    // AndroidX
+    implementation 'androidx.core:core-ktx:1.12.0'
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+    // BiometricPrompt gates locked chats (fingerprint/face, PIN fallback).
+    implementation 'androidx.biometric:biometric:1.1.0'
+
+    // WorkManager: daily encrypted backup survives reboots and updates
+    implementation 'androidx.work:work-runtime-ktx:2.9.1'
+
+    // Jetpack Compose (Dialogue-inspired presentation layer)
+    implementation platform('androidx.compose:compose-bom:2024.12.01')
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.ui:ui-graphics'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-icons-core'
+    implementation 'androidx.compose.material:material-icons-extended'
+    implementation 'androidx.compose.animation:animation'
+    implementation 'androidx.activity:activity-compose:1.9.3'
+    implementation 'androidx.navigation:navigation-compose:2.8.5'
+    implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.8.7'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7'
+    debugImplementation 'androidx.compose.ui:ui-tooling'
+
+    // Core library desugaring (required by libsignal-android)
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:1.1.6'
+
+    // Testing
+    testImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.1.5'
+    androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'
+
+    // RecyclerView
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
+
+    // Lifecycle for LiveData observe
+    implementation 'androidx.lifecycle:lifecycle-livedata-ktx:2.7.0'
+
+    // Room + SQLCipher
+    implementation 'androidx.room:room-runtime:2.6.1'
+    implementation 'androidx.room:room-ktx:2.6.1'
+    kapt('androidx.room:room-compiler:2.6.1')
+    implementation 'net.zetetic:android-database-sqlcipher:4.5.4'
+
+    // Coil: async image loading with animated GIF / animated WebP (stickers)
+    implementation 'io.coil-kt:coil-compose:2.7.0'
+    implementation 'io.coil-kt:coil-gif:2.7.0'
+
+    // CameraX powers the WhatsApp-style in-app camera (preview, capture, flip).
+    implementation 'androidx.camera:camera-core:1.3.4'
+    implementation 'androidx.camera:camera-camera2:1.3.4'
+    implementation 'androidx.camera:camera-lifecycle:1.3.4'
+    // Video + video note recording (Recorder/VideoCapture).
+    implementation 'androidx.camera:camera-video:1.3.4'
+    implementation 'androidx.camera:camera-view:1.3.4'
+
+    // Tink for StreamingAead
+    implementation 'com.google.crypto.tink:tink-android:1.10.0'
+
+    // Security - Keystore for SQLCipher passphrase
+    implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+
+    // Coroutines/Flow
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1'
+
+    // Serialization
+    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3'
+
+    // HTTP + WebSocket transport for the NanuChat API
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+
+    // Firebase Cloud Messaging (FCM) for background push notifications
+    // Using Firebase BOM for version management
+    implementation platform('com.google.firebase:firebase-bom:33.1.2')
+    implementation 'com.google.firebase:firebase-messaging-ktx'
+    implementation 'com.google.firebase:firebase-messaging'
+}
