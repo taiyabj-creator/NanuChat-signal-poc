@@ -48,7 +48,7 @@ class AppContainer(context: Context) {
     }
 
     val prefs: SharedPreferences =
-        appContext.getSharedPreferences("nanuchat_session", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE)
 
     // ---------------------------------------------------------------------
     // Appearance (dark mode + chat wallpaper)
@@ -438,11 +438,39 @@ class AppContainer(context: Context) {
         }
     }.getOrDefault(emptyList())
 
+    /**
+     * Whether taps, sends and other actions vibrate. Default: on, matching
+     * WhatsApp. A few safety-critical cues (reacting to someone's message and
+     * arming swipe-to-reply) stay compulsory even when this is off.
+     */
+    fun vibrationEnabled(): Boolean = prefs.getBoolean(KEY_VIBRATION, true)
+
+    fun setVibrationEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VIBRATION, enabled).apply()
+    }
+
     /** Whether this device tells the peer that messages were read. Default: on. */
     fun readReceiptsEnabled(): Boolean = prefs.getBoolean(KEY_READ_RECEIPTS, true)
 
     fun setReadReceiptsEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_READ_RECEIPTS, enabled).apply()
+    }
+
+    /**
+     * Server message ids this device displayed but has not yet acknowledged as
+     * read because the network call failed or the process died mid-flight.
+     * Persisted so blue ticks are repaired on the next start rather than lost.
+     */
+    fun readAckPending(): Set<Long> =
+        prefs.getStringSet(KEY_READ_ACK_PENDING, emptySet())
+            .orEmpty()
+            .mapNotNull { it.toLongOrNull() }
+            .toSet()
+
+    fun setReadAckPending(ids: Set<Long>) {
+        prefs.edit()
+            .putStringSet(KEY_READ_ACK_PENDING, ids.map { it.toString() }.toSet())
+            .apply()
     }
 
     /** Whether this device shares its online/last-seen status. Default: on. */
@@ -665,7 +693,11 @@ class AppContainer(context: Context) {
         /** Shared with [com.nanu.chat.signalpoc.fcm.NanuFirebaseMessagingService]. */
         const val PEER_CACHE_PREFS = "nanu_chat_cache"
         private const val KEY_CACHED_PEERS = "cached_peers"
+        /** Shared prefs file; read by [com.nanu.chat.signalpoc.ui.component.WaHaptics]. */
+        const val SESSION_PREFS = "nanuchat_session"
+        const val KEY_VIBRATION = "vibration_enabled"
         const val KEY_READ_RECEIPTS = "read_receipts_enabled"
+        private const val KEY_READ_ACK_PENDING = "read_ack_pending_ids"
         const val KEY_PRESENCE_VISIBLE = "presence_visible"
         const val KEY_PHOTO_HD = "photo_hd_default"
         private const val KEY_MEDIA_AUTO_WIFI = "media_auto_wifi"

@@ -54,12 +54,14 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Password
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SettingsBrightness
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.material.icons.filled.Warning
@@ -114,6 +116,7 @@ import com.nanu.chat.signalpoc.BuildConfig
 import com.nanu.chat.signalpoc.data.AvatarStore
 import com.nanu.chat.signalpoc.net.DeviceInfo
 import com.nanu.chat.signalpoc.ui.component.BottomTab
+import com.nanu.chat.signalpoc.ui.component.ChangePasswordDialog
 import com.nanu.chat.signalpoc.ui.component.FullScreenAvatar
 import com.nanu.chat.signalpoc.ui.component.NanuBottomBar
 import com.nanu.chat.signalpoc.ui.component.OpenBackupDocument
@@ -183,6 +186,7 @@ fun SettingsScreen(
     var showQualityPicker by remember { mutableStateOf(false) }
     var showAutoDownloadPicker by remember { mutableStateOf(false) }
     var showAppLockTimeout by remember { mutableStateOf(false) }
+    var showChangePassword by remember { mutableStateOf(false) }
     var searchOpen by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     // Which sub-page is open, or null for the top-level menu.
@@ -315,7 +319,9 @@ fun SettingsScreen(
         "Chats", "Theme", "Chat theme", "Chat wallpaper", "Media upload quality",
         "Chat backup", "Restore backup"
     )
-    val showNotifications = show("Notifications", "Notifications are", "Notification tone")
+    val showNotifications = show(
+        "Notifications", "Notifications are", "Notification tone", "Vibration"
+    )
     val showStorage = show(
         "Storage and data", "Download from server", "Daily backup",
         "Last backup", "Media auto-download"
@@ -503,6 +509,17 @@ fun SettingsScreen(
                                 trailing = {}
                             )
                         }
+                    }
+                }
+                item { SettingsGroupHeader("Security") }
+                item {
+                    SettingsGroup {
+                        SettingsRow(
+                            icon = Icons.Filled.Password,
+                            title = "Change password",
+                            subtitle = "Verify your current password and choose a new one",
+                            onClick = { showChangePassword = true }
+                        )
                     }
                 }
                 item { SettingsGroupHeader("Session") }
@@ -728,6 +745,14 @@ fun SettingsScreen(
                             onClick = openTonePicker,
                             trailing = { ActionLabel("Change") }
                         )
+                        SettingsDivider()
+                        SettingsSwitchRow(
+                            icon = Icons.Filled.Vibration,
+                            title = "Vibration",
+                            subtitle = "Vibrate for messages, reactions and replies",
+                            checked = state.vibration,
+                            onCheckedChange = viewModel::setVibration
+                        )
                     }
                 }
             }
@@ -800,6 +825,15 @@ fun SettingsScreen(
             }
         }
         }
+    }
+
+    if (showChangePassword) {
+        ChangePasswordDialog(
+            onDismiss = { showChangePassword = false },
+            onSubmit = { current, newPassword, onResult ->
+                viewModel.changePassword(current, newPassword, onResult)
+            }
+        )
     }
 
     if (showAppLockTimeout) {

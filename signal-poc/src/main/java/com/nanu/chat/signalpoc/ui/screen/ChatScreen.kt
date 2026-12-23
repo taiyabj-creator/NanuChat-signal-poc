@@ -61,6 +61,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -132,6 +133,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -1926,7 +1928,11 @@ fun ChatScreen(
                                                                 reactions = reactions.map { it.emoji },
                                                                 myReaction = myReaction,
                                                                 onReaction = { emoji ->
-                                                                    waHaptics.tick()
+                                                                    if (!message.outgoing) {
+                                                                        waHaptics.reaction()
+                                                                    } else {
+                                                                        waHaptics.tick()
+                                                                    }
                                                                     when {
                                                                         serverId == null -> Unit
                                                                         emoji == "+" -> {
@@ -2026,6 +2032,11 @@ fun ChatScreen(
                                                         },
                                                         onStickerOptions = { stickerOptionsFor = it },
                                                         onToggleReaction = { target, emoji ->
+                                                            if (!target.outgoing) {
+                                                                waHaptics.reaction()
+                                                            } else {
+                                                                waHaptics.tick()
+                                                            }
                                                             val serverId = target.serverId
                                                             if (serverId != null) {
                                                                 val mine = target.reactions.orEmpty()
@@ -2442,7 +2453,11 @@ fun ChatScreen(
         ReactionPickerDialog(
             onDismiss = { reactionPickerFor = null },
             onReaction = { emoji ->
-                waHaptics.tick()
+                if (!message.outgoing) {
+                    waHaptics.reaction()
+                } else {
+                    waHaptics.tick()
+                }
                 reactionPickerFor = null
                 selectedMessages = emptyList()
                 viewModel.addReaction(serverId, emoji)
@@ -2699,12 +2714,18 @@ private fun MessageBubble(
     // Swipe-to-reply, WhatsApp style: any bubble slides right towards a reply
     // arrow pinned to the leading edge. Crossing the threshold arms the arrow
     // (green tint plus one haptic tick) and releasing inserts the quote.
-    val dragThreshold = 64.dp
+    // The threshold stays modest because outgoing bubbles sit against the right
+    // screen edge: a short right-aligned "Hey" has only ~40-60dp of travel
+    // before the finger reaches the edge, so a 64dp bar made own messages feel
+    // un-swipeable.
+    val dragThreshold = 32.dp
     val maxSwipe = 96.dp
     val density = LocalDensity.current
     val thresholdPx = with(density) { dragThreshold.toPx() }
     val maxSwipePx = with(density) { maxSwipe.toPx() }
     val waHaptics = rememberWaHaptics()
+    val latestMessage by rememberUpdatedState(message)
+    val latestSwipeReply by rememberUpdatedState(onSwipeReply)
     var swipeOffset by remember { mutableStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     val animatedOffset by animateFloatAsState(
@@ -2719,7 +2740,43 @@ private fun MessageBubble(
     val reveal = (animatedOffset / maxSwipePx.coerceAtLeast(1f)).coerceIn(0f, 1f)
     val armed = animatedOffset >= thresholdPx
 
-    Box(modifier = Modifier.fillMaxWidth()) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            // WhatsApp lets you drag from anywhere across the message row -
+            // the bubble itself or the empty horizontal run beside it - to
+            // reply to that message.
+            .pointerInput(message.id) {
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        dragging = true
+                        swipeOffset = 0f
+                    },
+                    onDragEnd = {
+                        val passed = swipeOffset >= thresholdPx
+                        dragging = false
+                        swipeOffset = 0f
+                        if (passed && !latestMessage.deletedForEveryone) {
+                            latestSwipeReply(latestMessage)
+                        }
+                    },
+                    onDragCancel = {
+                        dragging = false
+                        swipeOffset = 0f
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        val next = (swipeOffset + dragAmount).coerceIn(0f, maxSwipePx)
+                        // One tick the moment the swipe becomes a reply,
+                        // exactly like WhatsApp's haptic cue.
+                        if (swipeOffset < thresholdPx && next >= thresholdPx) {
+                            waHaptics.swipeReply()
+                        }
+                        swipeOffset = next
+                    }
+                )
+            }
+    ) {
         // Reply arrow revealed behind the bubble as it slides.
         if (reveal > 0.01f) {
             val dark = LocalNanuPalette.current.isDark
@@ -2785,6 +2842,9 @@ private fun MessageBubble(
                 Column(
                 modifier = Modifier
                     .widthIn(max = BubbleDimens.maxTextWidth)
+                    // Keep edge-gesture navigation from stealing the rightward
+                    // swipe that starts on an outgoing bubble near the right edge.
+                    .systemGestureExclusion()
                     .clip(shape)
                     .background(
                         when {
@@ -2841,34 +2901,11 @@ private fun MessageBubble(
                             else -> BubbleDimens.bottomPadding
                         }
                     )
-                    .pointerInput(message) {
-                        detectHorizontalDragGestures(
-                            onDragStart = {
-                                dragging = true
-                                swipeOffset = 0f
-                            },
-                            onDragEnd = {
-                                val passed = swipeOffset >= thresholdPx
-                                dragging = false
-                                swipeOffset = 0f
-                                if (passed && !deleted) onSwipeReply(message)
-                            },
-                            onDragCancel = {
-                                dragging = false
-                                swipeOffset = 0f
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                change.consume()
-                                val next = (swipeOffset + dragAmount).coerceIn(0f, maxSwipePx)
-                                // One tick the moment the swipe becomes a reply,
-                                // exactly like WhatsApp's haptic cue.
-                                if (swipeOffset < thresholdPx && next >= thresholdPx) {
-                                    waHaptics.tick()
-                                }
-                                swipeOffset = next
-                            }
-                        )
-                    }
+                    // Keyed on the row id, not the whole entity: read receipts
+                    // update the entity mid-gesture and used to restart this
+                    // coroutine, cancelling the swipe in the user's hand.
+                    // Gesture lives on the full-width row above, so the empty
+                    // area beside the bubble replies to the same message too.
             ) {
             if (!deleted && quotedAuthor != null) {
                 QuoteBlock(

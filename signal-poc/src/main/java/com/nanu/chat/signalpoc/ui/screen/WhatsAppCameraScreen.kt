@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
@@ -31,6 +32,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +53,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -64,6 +68,7 @@ import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -77,6 +82,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -92,6 +98,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalDensity
@@ -114,6 +121,7 @@ import com.nanu.chat.signalpoc.ui.theme.WaBrandGreen
 import com.nanu.chat.signalpoc.ui.util.NanuImageLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -150,7 +158,7 @@ fun WhatsAppCameraScreen(
     val loader = remember(context) { NanuImageLoader.get(context) }
     val waHaptics = rememberWaHaptics()
 
-    val hd = initialHd
+    var hd by remember { mutableStateOf(initialHd) }
     // Remember the last camera the user chose; the first launch defaults to the
     // selfie camera like WhatsApp's camera, then respects a later switch.
     val cameraPrefs = remember(context) {
@@ -188,6 +196,8 @@ fun WhatsAppCameraScreen(
     var showGallery by remember { mutableStateOf(false) }
     var recentMedia by remember { mutableStateOf<List<GalleryMedia>>(emptyList()) }
     var allMedia by remember { mutableStateOf<List<GalleryMedia>>(emptyList()) }
+    var stripExpanded by remember { mutableStateOf(false) }
+    var stripDrag by remember { mutableFloatStateOf(0f) }
     var enabled by remember { mutableStateOf(hasCameraPermission(context)) }
     // The filmstrip reads the device gallery (photos and videos). Without the
     // grant MediaStore only returns this app's own media, which made the strip
@@ -219,7 +229,7 @@ fun WhatsAppCameraScreen(
     LaunchedEffect(mediaGranted) {
         if (mediaGranted) {
             val loaded = withContext(Dispatchers.IO) { loadGalleryMedia(context) }
-            recentMedia = loaded.take(12)
+            recentMedia = loaded
             allMedia = loaded
         } else {
             recentMedia = emptyList()
@@ -637,35 +647,123 @@ fun WhatsAppCameraScreen(
                         .fillMaxWidth()
                         .padding(bottom = 16.dp)
                 ) {
-                    // Edge-to-edge filmstrip: 72dp squares with 4dp gaps, no
-                    // "All media" tile; the gallery circle opens the full grid.
+                    // Edge-to-edge filmstrip: 72dp squares with 4dp gaps. A
+                    // small handle above it expands the strip upward into a
+                    // scrollable grid of every recent photo and video, matching
+                    // WhatsApp's camera-roll reveal.
                     if (recentMedia.isNotEmpty()) {
-                        LazyRow(
+                        if (stripExpanded) {
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(4),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp)
+                                    .height(232.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.Black.copy(alpha = 0.55f)),
+                                contentPadding = PaddingValues(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                items(allMedia, key = { it.uri.toString() }) { item ->
+                                    Box(
+                                        modifier = Modifier
+                                            .aspectRatio(1f)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .clickable { galleryPick = item }
+                                    ) {
+                                        GalleryThumb(
+                                            media = item,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        if (item.isVideo) {
+                                            GalleryVideoBadge(
+                                                durationMs = item.durationMs,
+                                                fontSize = 9,
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                        }
+
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(72.dp),
-                            contentPadding = PaddingValues(horizontal = 0.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            items(recentMedia, key = { it.uri.toString() }) { item ->
-                                Box(
-                                    modifier = Modifier
-                                        .size(72.dp)
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .clickable { galleryPick = item }
-                                ) {
-                                    GalleryThumb(
-                                        media = item,
-                                        modifier = Modifier.fillMaxSize()
+                                .height(22.dp)
+                                .clickable { stripExpanded = !stripExpanded }
+                                .pointerInput(stripExpanded) {
+                                    detectVerticalDragGestures(
+                                        onDragEnd = {
+                                            if (stripDrag < -18f && !stripExpanded) stripExpanded = true
+                                            if (stripDrag > 18f && stripExpanded) stripExpanded = false
+                                            stripDrag = 0f
+                                        },
+                                        onDragCancel = { stripDrag = 0f },
+                                        onVerticalDrag = { change, amount ->
+                                            change.consume()
+                                            stripDrag += amount
+                                        }
                                     )
-                                    if (item.isVideo) {
-                                        GalleryVideoBadge(
-                                            durationMs = item.durationMs,
-                                            fontSize = 9,
-                                            modifier = Modifier
-                                                .align(Alignment.BottomStart)
-                                                .padding(4.dp)
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 32.dp, height = 18.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(Color.Black.copy(alpha = 0.45f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (stripExpanded) {
+                                        Icons.Filled.KeyboardArrowDown
+                                    } else {
+                                        Icons.Filled.KeyboardArrowUp
+                                    },
+                                    contentDescription = if (stripExpanded) {
+                                        "Collapse recent media"
+                                    } else {
+                                        "Expand recent media"
+                                    },
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+
+                        if (!stripExpanded) {
+                            LazyRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(72.dp),
+                                contentPadding = PaddingValues(horizontal = 0.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                items(recentMedia, key = { it.uri.toString() }) { item ->
+                                    Box(
+                                        modifier = Modifier
+                                            .size(72.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .clickable { galleryPick = item }
+                                    ) {
+                                        GalleryThumb(
+                                            media = item,
+                                            modifier = Modifier.fillMaxSize()
                                         )
+                                        if (item.isVideo) {
+                                            GalleryVideoBadge(
+                                                durationMs = item.durationMs,
+                                                fontSize = 9,
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(4.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -788,8 +886,9 @@ fun WhatsAppCameraScreen(
                 AllMediaGallery(
                     media = allMedia,
                     granted = mediaGranted,
-                    hd = initialHd,
+                    hd = hd,
                     loader = loader,
+                    onToggleHd = { hd = !hd },
                     onClose = { showGallery = false },
                     onRequestAccess = {
                         mediaLauncher.launch(
@@ -807,8 +906,10 @@ fun WhatsAppCameraScreen(
 }
 
 /**
- * Full-screen "All media" grid. Mirrors WhatsApp: dark surface, close button,
- * a title with the count, and a tiled grid of every image in the device gallery.
+ * Full-screen "All media" gallery behind the camera's gallery button. Mirrors
+ * WhatsApp: dark surface, close button, a "Recents ▾" title that opens the
+ * shared folder sheet, a tappable HD chip and a 4-column grid of every photo
+ * and video in the selected folder.
  */
 @Composable
 private fun AllMediaGallery(
@@ -816,11 +917,40 @@ private fun AllMediaGallery(
     granted: Boolean,
     hd: Boolean,
     loader: coil.ImageLoader,
+    onToggleHd: () -> Unit,
     onClose: () -> Unit,
     onRequestAccess: () -> Unit,
     onPick: (GalleryMedia) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var selectedFolderId by remember { mutableStateOf("recents") }
+    var folderMenuOpen by remember { mutableStateOf(false) }
+    val folders = remember(media) { buildGalleryFolders(media) }
+    val currentFolder = folders.firstOrNull { it.id == selectedFolderId } ?: folders.firstOrNull()
+    val visibleMedia = currentFolder?.items.orEmpty()
+
+    val systemPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val item = withContext(Dispatchers.IO) { galleryMediaFromUri(context, uri) }
+                onPick(item)
+            }
+        }
+    }
+    val openSystemPicker: () -> Unit = {
+        folderMenuOpen = false
+        runCatching {
+            systemPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+            )
+        }.onFailure {
+            Toast.makeText(context, "No system photo picker available", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -841,15 +971,20 @@ private fun AllMediaGallery(
                     Icon(Icons.Filled.Close, "Close", tint = Color.White)
                 }
                 Row(
-                    modifier = Modifier.align(Alignment.Center),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { folderMenuOpen = true }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Recents",
+                        text = currentFolder?.name ?: "Recents",
                         color = Color.White,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                    Spacer(Modifier.width(2.dp))
                     Icon(
                         imageVector = Icons.Filled.KeyboardArrowDown,
                         contentDescription = "Select folder",
@@ -860,22 +995,12 @@ private fun AllMediaGallery(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .padding(end = 10.dp)
-                        .size(width = 36.dp, height = 28.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (hd) WaBrandGreen else Color.Transparent)
-                        .border(
-                            1.5.dp,
-                            if (hd) Color.Transparent else Color.White.copy(alpha = 0.6f),
-                            RoundedCornerShape(6.dp)
-                        ),
-                    contentAlignment = Alignment.Center
+                        .padding(end = 8.dp)
                 ) {
-                    Text(
-                        text = "HD",
-                        color = if (hd) Color(0xFF0B141A) else Color.White.copy(alpha = 0.75f),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.ExtraBold
+                    GalleryHdChip(
+                        hd = hd,
+                        textColor = Color.White,
+                        onToggle = onToggleHd
                     )
                 }
             }
@@ -904,21 +1029,21 @@ private fun AllMediaGallery(
                     }
                 }
 
-                media.isEmpty() -> {
+                visibleMedia.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("No photos or videos found", color = Color.White.copy(alpha = 0.7f))
                     }
                 }
 
                 else -> {
-                    androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
-                        columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(4),
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(4),
                         contentPadding = PaddingValues(0.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(media, key = { it.uri.toString() }) { item ->
+                        items(visibleMedia, key = { it.uri.toString() }) { item ->
                             Box(
                                 modifier = Modifier
                                     .aspectRatio(1f)
@@ -941,6 +1066,27 @@ private fun AllMediaGallery(
                     }
                 }
             }
+        }
+
+        if (folderMenuOpen) {
+            GalleryFolderSheet(
+                folders = folders,
+                currentFolder = currentFolder,
+                dark = true,
+                textColor = Color.White,
+                fieldColor = Color(0xFF1F2C33),
+                hd = hd,
+                onToggleHd = onToggleHd,
+                onClose = { folderMenuOpen = false },
+                onSelectFolder = { folder ->
+                    if (folder.isSystemPicker) {
+                        openSystemPicker()
+                    } else {
+                        selectedFolderId = folder.id
+                        folderMenuOpen = false
+                    }
+                }
+            )
         }
     }
 }

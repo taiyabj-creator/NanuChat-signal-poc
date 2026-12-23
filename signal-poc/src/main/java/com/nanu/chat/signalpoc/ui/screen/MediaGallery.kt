@@ -441,10 +441,10 @@ fun GalleryVideoBadge(
     }
 }
 
-private enum class GalleryFolderIcon { None, MoreApps, SeeMore }
+enum class GalleryFolderIcon { None, MoreApps, SeeMore }
 
 /** One row in WhatsApp's folder sheet. */
-private data class GalleryFolder(
+data class GalleryFolder(
     val id: String,
     val name: String,
     val subtitle: String,
@@ -454,7 +454,7 @@ private data class GalleryFolder(
     val icon: GalleryFolderIcon = GalleryFolderIcon.None
 )
 
-private fun buildGalleryFolders(media: List<GalleryMedia>): List<GalleryFolder> {
+fun buildGalleryFolders(media: List<GalleryMedia>): List<GalleryFolder> {
     if (media.isEmpty()) return emptyList()
     val folders = ArrayList<GalleryFolder>()
     fun add(id: String, name: String, items: List<GalleryMedia>) {
@@ -535,7 +535,7 @@ private fun buildGalleryFolders(media: List<GalleryMedia>): List<GalleryFolder> 
 }
 
 @Composable
-private fun GalleryHdChip(
+fun GalleryHdChip(
     hd: Boolean,
     textColor: Color,
     onToggle: () -> Unit
@@ -1114,220 +1114,253 @@ fun MediaGalleryPickerDialog(
             // gallery with every MediaStore bucket, an active green check,
             // "More apps" and a "See more" system photo-picker escape hatch.
             if (folderMenuOpen) {
-                val sheetColor = if (dark) Color(0xFF1F272B) else Color.White
-                val sheetScrim = remember { MutableInteractionSource() }
+                GalleryFolderSheet(
+                    folders = folders,
+                    currentFolder = currentFolder,
+                    dark = dark,
+                    textColor = textColor,
+                    fieldColor = fieldColor,
+                    hd = hd,
+                    onToggleHd = { hd = !hd },
+                    onClose = { folderMenuOpen = false },
+                    onSelectFolder = { folder ->
+                        if (folder.isSystemPicker) {
+                            openSystemPicker()
+                        } else {
+                            selectedFolderId = folder.id
+                            folderMenuOpen = false
+                        }
+                    }
+                )
+            }
+        }
+    }
+}
+
+
+/**
+ * Shared WhatsApp folder sheet used by both the chat media picker and the
+ * in-camera gallery: rounded bottom sheet over a dimmed scrim with a drag
+ * handle, close button, current folder title, HD chip and every MediaStore
+ * bucket. Selecting a normal folder switches the grid; system-picker rows are
+ * handed back to the caller through [onSelectFolder].
+ */
+@Composable
+fun GalleryFolderSheet(
+    folders: List<GalleryFolder>,
+    currentFolder: GalleryFolder?,
+    dark: Boolean,
+    textColor: Color,
+    fieldColor: Color,
+    hd: Boolean,
+    onToggleHd: () -> Unit,
+    onClose: () -> Unit,
+    onSelectFolder: (GalleryFolder) -> Unit
+) {
+    val sheetColor = if (dark) Color(0xFF1F272B) else Color.White
+    val sheetScrim = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.45f))
+            .clickable(
+                interactionSource = sheetScrim,
+                indication = null,
+                onClick = onClose
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .fillMaxHeight(0.72f)
+                .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp))
+                .background(sheetColor)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 9.dp),
+                contentAlignment = Alignment.Center
+            ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.45f))
-                        .clickable(
-                            interactionSource = sheetScrim,
-                            indication = null,
-                            onClick = { folderMenuOpen = false }
-                        )
+                        .size(width = 38.dp, height = 4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(textColor.copy(alpha = 0.35f))
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(64.dp)
+                    .padding(horizontal = 4.dp)
+            ) {
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.align(Alignment.CenterStart)
                 ) {
-                    Column(
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Close folders",
+                        tint = textColor
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = currentFolder?.name ?: "Recents",
+                        color = textColor,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Icon(
+                        imageVector = Icons.Filled.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = textColor,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 8.dp)
+                ) {
+                    GalleryHdChip(
+                        hd = hd,
+                        textColor = textColor,
+                        onToggle = onToggleHd
+                    )
+                }
+            }
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+                contentPadding = PaddingValues(bottom = 12.dp)
+            ) {
+                listItems(folders, key = { it.id }) { folder ->
+                    val active = !folder.isSystemPicker && folder.id == (currentFolder?.id ?: "recents")
+                    Row(
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .fillMaxHeight(0.72f)
-                            .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp))
-                            .background(sheetColor)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {}
-                            )
+                            .clickable { onSelectFolder(folder) }
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 9.dp),
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(12.dp)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(width = 38.dp, height = 4.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(textColor.copy(alpha = 0.35f))
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(64.dp)
-                                .padding(horizontal = 4.dp)
-                        ) {
-                            IconButton(
-                                onClick = { folderMenuOpen = false },
-                                modifier = Modifier.align(Alignment.CenterStart)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Close folders",
-                                    tint = textColor
-                                )
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = currentFolder?.name ?: "Recents",
-                                    color = textColor,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Spacer(Modifier.width(2.dp))
-                                Icon(
-                                    imageVector = Icons.Filled.KeyboardArrowDown,
-                                    contentDescription = null,
-                                    tint = textColor,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .padding(end = 8.dp)
-                            ) {
-                                GalleryHdChip(
-                                    hd = hd,
-                                    textColor = textColor,
-                                    onToggle = { hd = !hd }
-                                )
-                            }
-                        }
-                        LazyColumn(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .navigationBarsPadding(),
-                            contentPadding = PaddingValues(bottom = 12.dp)
-                        ) {
-                            listItems(folders, key = { it.id }) { folder ->
-                                val active = !folder.isSystemPicker && folder.id == (currentFolder?.id ?: "recents")
-                                Row(
+                            when (folder.icon) {
+                                GalleryFolderIcon.MoreApps -> Box(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (folder.isSystemPicker) {
-                                                openSystemPicker()
-                                            } else {
-                                                selectedFolderId = folder.id
-                                                folderMenuOpen = false
-                                            }
-                                        }
-                                        .padding(horizontal = 20.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .fillMaxSize()
+                                        .background(Color(0xFF4C9AFF)),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(52.dp)
-                                            .clip(RoundedCornerShape(12.dp)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        when (folder.icon) {
-                                            GalleryFolderIcon.MoreApps -> Box(
-                                                modifier = Modifier
-                                                    .fillMaxSize()
-                                                    .background(Color(0xFF4C9AFF)),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.Folder,
-                                                    contentDescription = null,
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(28.dp)
-                                                )
-                                            }
-                                            GalleryFolderIcon.SeeMore -> Box(
-                                                modifier = Modifier
-                                                    .fillMaxSize()
-                                                    .background(if (dark) Color(0xFF2A3338) else Color(0xFFE9EDEF)),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.PhotoLibrary,
-                                                    contentDescription = null,
-                                                    tint = if (dark) Color.White else Color(0xFF54656F),
-                                                    modifier = Modifier.size(27.dp)
-                                                )
-                                            }
-                                            GalleryFolderIcon.None -> {
-                                                val thumb = folder.thumb
-                                                if (thumb != null) {
-                                                    GalleryThumb(
-                                                        media = thumb,
-                                                        modifier = Modifier.fillMaxSize()
-                                                    )
-                                                    if (thumb.isVideo) {
-                                                        GalleryVideoBadge(
-                                                            durationMs = thumb.durationMs,
-                                                            fontSize = 8,
-                                                            modifier = Modifier
-                                                                .align(Alignment.BottomStart)
-                                                                .padding(3.dp)
-                                                        )
-                                                    }
-                                                } else {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .fillMaxSize()
-                                                            .background(fieldColor),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Filled.Folder,
-                                                            contentDescription = null,
-                                                            tint = textColor.copy(alpha = 0.6f),
-                                                            modifier = Modifier.size(26.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Spacer(Modifier.width(18.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = folder.name,
-                                            color = textColor,
-                                            fontSize = 18.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                    Icon(
+                                        imageVector = Icons.Filled.Folder,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+                                GalleryFolderIcon.SeeMore -> Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(if (dark) Color(0xFF2A3338) else Color(0xFFE9EDEF)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PhotoLibrary,
+                                        contentDescription = null,
+                                        tint = if (dark) Color.White else Color(0xFF54656F),
+                                        modifier = Modifier.size(27.dp)
+                                    )
+                                }
+                                GalleryFolderIcon.None -> {
+                                    val thumb = folder.thumb
+                                    if (thumb != null) {
+                                        GalleryThumb(
+                                            media = thumb,
+                                            modifier = Modifier.fillMaxSize()
                                         )
-                                        if (folder.subtitle.isNotBlank()) {
-                                            Spacer(Modifier.height(2.dp))
-                                            Text(
-                                                text = folder.subtitle,
-                                                color = textColor.copy(alpha = 0.62f),
-                                                fontSize = 14.sp,
-                                                maxLines = 1,
-                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                        if (thumb.isVideo) {
+                                            GalleryVideoBadge(
+                                                durationMs = thumb.durationMs,
+                                                fontSize = 8,
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(3.dp)
+                                            )
+                                        }
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(fieldColor),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Folder,
+                                                contentDescription = null,
+                                                tint = textColor.copy(alpha = 0.6f),
+                                                modifier = Modifier.size(26.dp)
                                             )
                                         }
                                     }
-                                    if (active) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Check,
-                                            contentDescription = "Selected folder",
-                                            tint = WaBrandGreen,
-                                            modifier = Modifier.size(24.dp)
-                                        )
-                                    } else if (folder.id == "more_apps") {
-                                        Icon(
-                                            imageVector = Icons.Filled.KeyboardArrowRight,
-                                            contentDescription = null,
-                                            tint = textColor.copy(alpha = 0.55f),
-                                            modifier = Modifier.size(24.dp)
-                                        )
-                                    }
                                 }
                             }
+                        }
+                        Spacer(Modifier.width(18.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = folder.name,
+                                color = textColor,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            )
+                            if (folder.subtitle.isNotBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = folder.subtitle,
+                                    color = textColor.copy(alpha = 0.62f),
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (active) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = "Selected folder",
+                                tint = WaBrandGreen,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        } else if (folder.id == "more_apps") {
+                            Icon(
+                                imageVector = Icons.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = textColor.copy(alpha = 0.55f),
+                                modifier = Modifier.size(24.dp)
+                            )
                         }
                     }
                 }

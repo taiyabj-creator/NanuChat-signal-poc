@@ -212,7 +212,7 @@ interface ChatMessageDao {
         "UPDATE chat_messages SET read_at = :readAt " +
             "WHERE peer_id = :peerId AND outgoing = 0 AND read_at IS NULL " +
             // View-once rows stay unread until the user actually opens them.
-            "AND view_once = 0"
+            "AND view_once = 0 AND server_id IS NULL"
     )
     fun markAllInboundReadLocally(peerId: Long, readAt: Long)
 

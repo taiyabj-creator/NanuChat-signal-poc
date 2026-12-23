@@ -33,6 +33,8 @@ data class SettingsUiState(
     val connected: Boolean = false,
     val readReceipts: Boolean = true,
     val presenceVisible: Boolean = true,
+    /** Haptic feedback for taps/sends (Settings > Notifications). */
+    val vibration: Boolean = true,
     /** Send photos in HD quality by default (Settings > Chats). */
     val hdPhotos: Boolean = false,
     /** Wall-clock millis of the newest local backup, or null. */
@@ -58,6 +60,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     private val _readReceipts = MutableStateFlow(container.readReceiptsEnabled())
     private val _presenceVisible = MutableStateFlow(container.presenceVisible())
+    private val _vibration = MutableStateFlow(container.vibrationEnabled())
     private val _hdPhotos = MutableStateFlow(container.hdPhotosByDefault())
     private val _lastBackupAt = MutableStateFlow(loadLastBackup())
     private val _autoDownloadWifi = MutableStateFlow(container.autoDownloadOnWifi())
@@ -69,17 +72,23 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         val lastBackupAt: Long?,
         val autoWifi: Boolean,
         val autoMobile: Boolean,
-        val autoRoaming: Boolean
+        val autoRoaming: Boolean,
+        val vibration: Boolean
     )
 
-    private val miscPrefs = combine(
+    private val baseMiscPrefs = combine(
         _hdPhotos,
         _lastBackupAt,
         _autoDownloadWifi,
         _autoDownloadMobile,
         _autoDownloadRoaming
     ) { hd, lastBackup, wifi, mobile, roaming ->
-        MiscPrefs(hd, lastBackup, wifi, mobile, roaming)
+        MiscPrefs(hd, lastBackup, wifi, mobile, roaming, vibration = false)
+    }
+
+    private val miscPrefs = combine(baseMiscPrefs, _vibration) { misc, vibration ->
+        // combine() has no six-flow overload, so the sixth preference joins here.
+        misc.copy(vibration = vibration)
     }
 
     private data class LockPrefs(val enabled: Boolean, val timeoutMs: Long)
@@ -103,6 +112,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             connected = connected,
             readReceipts = receipts,
             presenceVisible = presence,
+            vibration = misc.vibration,
             hdPhotos = misc.hdPhotos,
             lastBackupAt = misc.lastBackupAt,
             autoDownloadWifi = misc.autoWifi,
@@ -120,6 +130,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             serverUrl = container.api.baseUrl,
             readReceipts = _readReceipts.value,
             presenceVisible = _presenceVisible.value,
+            vibration = _vibration.value,
             hdPhotos = _hdPhotos.value,
             lastBackupAt = _lastBackupAt.value,
             autoDownloadWifi = _autoDownloadWifi.value,
@@ -217,6 +228,30 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     fun setPresenceVisible(enabled: Boolean) {
         container.setPresenceVisible(enabled)
         _presenceVisible.value = enabled
+    }
+
+    /** Settings > Notifications > Vibration. */
+    fun setVibration(enabled: Boolean) {
+        container.setVibrationEnabled(enabled)
+        _vibration.value = enabled
+    }
+
+    /**
+     * Changes the account password after verifying the current one on the
+     * server. Completes on the main thread with either success or an error
+     * whose message can be shown directly in the dialog.
+     */
+    fun changePassword(
+        currentPassword: String,
+        newPassword: String,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { container.api.changePassword(currentPassword, newPassword) }
+            }
+            onResult(result)
+        }
     }
 
     /** Settings > Chats > Media upload quality. */

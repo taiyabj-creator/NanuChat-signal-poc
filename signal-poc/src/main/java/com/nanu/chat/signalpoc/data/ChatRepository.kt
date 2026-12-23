@@ -42,6 +42,8 @@ class ChatRepository(private val container: AppContainer) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val syncMutex = Mutex()
     private val backfillMutex = Mutex()
+    private val readMutex = Mutex()
+    private val readPrefsLock = Any()
 
     private val api get() = container.api
     private val dao get() = container.chatDb.messageDao()
@@ -198,6 +200,9 @@ class ChatRepository(private val container: AppContainer) {
         catchUpRunning = true
         scope.launch {
             try {
+                // Replay any read receipts that failed or were interrupted by
+                // process death before the fresh sync pulls status.
+                launch { retryPendingAcks() }
                 // Names, presence and session reconciliation are independent of
                 // the message fetch; run them concurrently with it.
                 launch { refreshPeers() }
@@ -636,21 +641,39 @@ class ChatRepository(private val container: AppContainer) {
             }
         }
 
-        val readIds = synchronized(readAckPending) { readAckPending.toList() }
+        val readIds = pendingReadIds()
         if (readIds.isNotEmpty() && container.readReceiptsEnabled()) {
             scope.launch {
-                try {
-                    withContext(Dispatchers.IO) { api.ackRead(readIds) }
-                    synchronized(readAckPending) { readAckPending.removeAll(readIds.toSet()) }
-                } catch (e: Exception) {
-                    Log.w(TAG, "read ack retry failed for $readIds", e)
+                withContext(Dispatchers.IO) {
+                    try {
+                        sendReadAck(readIds)
+                        clearPendingReadIds(readIds)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "read ack retry failed for $readIds", e)
+                    }
                 }
             }
         }
     }
 
     private val ackPending = mutableSetOf<Long>()
-    private val readAckPending = mutableSetOf<Long>()
+
+    private fun pendingReadIds(): Set<Long> = synchronized(readPrefsLock) {
+        container.readAckPending()
+    }
+
+    private fun addPendingReadIds(ids: Collection<Long>) = synchronized(readPrefsLock) {
+        container.setReadAckPending(container.readAckPending() + ids)
+    }
+
+    private fun clearPendingReadIds(ids: Collection<Long>) = synchronized(readPrefsLock) {
+        container.setReadAckPending(container.readAckPending() - ids.toSet())
+    }
+
+    /** Server caps read receipts at 100 ids per call, so chunk large sweeps. */
+    private suspend fun sendReadAck(ids: Collection<Long>) {
+        ids.distinct().chunked(100).forEach { chunk -> api.ackRead(chunk) }
+    }
 
     // ---------------------------------------------------------------------
     // Read receipts
@@ -664,36 +687,47 @@ class ChatRepository(private val container: AppContainer) {
     fun markConversationRead(peerId: Long) {
         scope.launch {
             withContext(Dispatchers.IO) {
-                val ids = try {
-                    dao.unreadInboundServerIds(peerId)
-                } catch (e: Exception) {
-                    Log.w(TAG, "read lookup failed for peer $peerId", e)
-                    return@withContext
-                }
+                readMutex.withLock {
+                    val ids = try {
+                        dao.unreadInboundServerIds(peerId)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "read lookup failed for peer $peerId", e)
+                        return@withLock
+                    }
 
-                val now = System.currentTimeMillis() / 1000
-                // Clear local unread for every inbound row, including rows
-                // without a server id; otherwise the badge can stick forever.
-                dao.markAllInboundReadLocally(peerId, now)
-                // Keep the notification seen floor in step with what is on
-                // screen, even if the screen's notification clear is delayed.
-                runCatching {
-                    com.nanu.chat.signalpoc.fcm.MessageNotifier.markSeen(
-                        container.context,
-                        peerId,
-                        dao.maxInboundServerIdForPeer(peerId)
-                    )
-                }
-                if (ids.isEmpty()) return@withContext
+                    val now = System.currentTimeMillis() / 1000
+                    val receiptsEnabled = container.readReceiptsEnabled()
+                    // Mark server-backed rows read explicitly and only the ids
+                    // we snapshotted. The blanket statement is limited to
+                    // legacy server-less rows: a message arriving between the
+                    // query and the update must stay unread so the next
+                    // LaunchedEffect run acknowledges it instead of silently
+                    // consuming it locally.
+                    if (ids.isNotEmpty()) {
+                        // Persist the pending receipt BEFORE marking the row
+                        // read locally. If the process dies or the request
+                        // fails, the next start/refresh replays the receipt.
+                        if (receiptsEnabled) addPendingReadIds(ids)
+                        dao.markInboundReadByServerIds(ids, now)
+                    }
+                    runCatching { dao.markAllInboundReadLocally(peerId, now) }
+                    // Keep the notification seen floor in step with what is on
+                    // screen, even if the screen's notification clear is delayed.
+                    runCatching {
+                        com.nanu.chat.signalpoc.fcm.MessageNotifier.markSeen(
+                            container.context,
+                            peerId,
+                            dao.maxInboundServerIdForPeer(peerId)
+                        )
+                    }
+                    if (ids.isEmpty() || !receiptsEnabled) return@withLock
 
-                dao.markInboundReadByServerIds(ids, now)
-                if (!container.readReceiptsEnabled()) return@withContext
-
-                try {
-                    api.ackRead(ids)
-                } catch (e: Exception) {
-                    Log.w(TAG, "read ack failed for $ids", e)
-                    synchronized(readAckPending) { readAckPending.addAll(ids) }
+                    try {
+                        sendReadAck(ids)
+                        clearPendingReadIds(ids)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "read ack failed for $ids", e)
+                    }
                 }
             }
         }
@@ -1537,11 +1571,21 @@ class ChatRepository(private val container: AppContainer) {
     fun markViewOnceRead(serverId: Long) {
         scope.launch {
             withContext(Dispatchers.IO) {
-                val now = System.currentTimeMillis() / 1000
-                runCatching { dao.markReadByServerIds(listOf(serverId), now) }
-                if (!container.readReceiptsEnabled()) return@withContext
-                runCatching { api.ackRead(listOf(serverId)) }
-                    .onFailure { Log.w(TAG, "view-once read ack failed for $serverId", it) }
+                readMutex.withLock {
+                    val now = System.currentTimeMillis() / 1000
+                    val receiptsEnabled = container.readReceiptsEnabled()
+                    if (receiptsEnabled) addPendingReadIds(listOf(serverId))
+                    // The recipient row is inbound (outgoing = 0); using the
+                    // sender-side helper never touched it.
+                    runCatching { dao.markInboundReadByServerIds(listOf(serverId), now) }
+                    if (!receiptsEnabled) return@withLock
+                    try {
+                        sendReadAck(listOf(serverId))
+                        clearPendingReadIds(listOf(serverId))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "view-once read ack failed for $serverId", e)
+                    }
+                }
             }
         }
     }

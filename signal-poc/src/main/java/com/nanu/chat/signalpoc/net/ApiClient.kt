@@ -257,6 +257,17 @@ class ApiClient(private val prefs: SharedPreferences) {
         return Me(json.getLong("id"), json.getString("username"))
     }
 
+    /**
+     * Verifies the current password and replaces it. Other linked devices are
+     * signed out by the server; this installation stays signed in.
+     */
+    fun changePassword(currentPassword: String, newPassword: String) {
+        val body = JSONObject()
+            .put("current_password", currentPassword)
+            .put("new_password", newPassword)
+        execute(post("/auth/change-password", body), authenticated = true)
+    }
+
     fun peers(): List<Peer> {
         val json = execute(get("/users"), authenticated = true) ?: return emptyList()
         val array = json.optJSONArray("users") ?: JSONArray()
