@@ -124,6 +124,8 @@ class CallManager(private val container: AppContainer) {
     private var disconnectJob: Job? = null
 
     private var pendingOfferSdp: String? = null
+    private var pendingUpgradeOfferSdp: String? = null
+    private var upgradeAcceptedForCallId: String? = null
     private var acceptWhenOfferArrives = false
     private var acceptCameraOn = true
 
@@ -278,6 +280,8 @@ class CallManager(private val container: AppContainer) {
         _callState.value = initial
         clearPersistedIncoming()
         pendingOfferSdp = null
+        pendingUpgradeOfferSdp = null
+        upgradeAcceptedForCallId = null
         acceptWhenOfferArrives = false
         synchronized(callSync) {
             pendingLocalCandidates.clear()
@@ -359,6 +363,8 @@ class CallManager(private val container: AppContainer) {
         if (!container.hasSession()) return@onMain
         val peerName = container.peerName(fromUserId) ?: "User $fromUserId"
         pendingOfferSdp = null
+        pendingUpgradeOfferSdp = null
+        upgradeAcceptedForCallId = null
         acceptWhenOfferArrives = false
         _callState.value = CallUiState(
             callId = callId,
@@ -494,19 +500,120 @@ class CallManager(private val container: AppContainer) {
     fun upgradeToVideo() = onMain {
         val state = _callState.value ?: return@onMain
         if (state.phase != CallPhase.ACTIVE || state.video) return@onMain
+        if (state.outgoingUpgradePending) return@onMain
         if (!hasPermission(Manifest.permission.CAMERA)) {
             toast("Camera permission required")
             return@onMain
         }
+        _callState.value = state.copy(outgoingUpgradePending = true)
+        container.chatRepository.sendCallSignal(
+            "call_upgrade_request",
+            JSONObject().put("call_id", state.callId)
+        )
+        toast("Requesting video call…")
+    }
+
+    /** Peer accepted our voice-to-video request: start the camera and offer video. */
+    private fun startAcceptedVideoUpgrade(callId: String) = onMain {
+        val state = _callState.value ?: return@onMain
+        if (state.callId != callId || state.phase != CallPhase.ACTIVE || state.video) return@onMain
         val pc = peerConnection ?: return@onMain
         if (localVideoTrack == null && !startLocalVideo(pc)) {
+            _callState.value = state.copy(outgoingUpgradePending = false)
+            container.chatRepository.sendCallSignal(
+                "call_upgrade_decline",
+                JSONObject().put("call_id", callId)
+            )
             toast("Could not start camera")
             return@onMain
         }
-        _callState.value = state.copy(video = true, videoEnabled = true, speakerOn = true)
+        val current = _callState.value ?: state
+        _callState.value = current.copy(
+            video = true,
+            videoEnabled = true,
+            speakerOn = true,
+            outgoingUpgradePending = false
+        )
         applyAudioRoute(true)
         startCallService()
-        renegotiateOffer(pc, state.callId)
+        renegotiateOffer(pc, callId)
+    }
+
+    /** User accepted the peer's on-screen request to switch to video. */
+    fun acceptVideoUpgrade() = onMain {
+        val state = _callState.value ?: return@onMain
+        if (state.phase != CallPhase.ACTIVE || !state.incomingUpgradeRequest) return@onMain
+        _callState.value = state.copy(incomingUpgradeRequest = false)
+        upgradeAcceptedForCallId = state.callId
+        val offer = pendingUpgradeOfferSdp
+        if (offer != null) {
+            pendingUpgradeOfferSdp = null
+            processVideoUpgradeOffer(state.callId, offer)
+        } else {
+            container.chatRepository.sendCallSignal(
+                "call_upgrade_accept",
+                JSONObject().put("call_id", state.callId)
+            )
+        }
+    }
+
+    /** User declined the peer's request to switch to video. */
+    fun declineVideoUpgrade() = onMain {
+        val state = _callState.value ?: return@onMain
+        if (state.phase != CallPhase.ACTIVE || !state.incomingUpgradeRequest) return@onMain
+        pendingUpgradeOfferSdp = null
+        _callState.value = state.copy(incomingUpgradeRequest = false)
+        container.chatRepository.sendCallSignal(
+            "call_upgrade_decline",
+            JSONObject().put("call_id", state.callId)
+        )
+    }
+
+    /** Applies an accepted video-upgrade SDP offer and answers it with local media. */
+    private fun processVideoUpgradeOffer(callId: String, sdp: String) {
+        val state = _callState.value ?: return
+        if (state.callId != callId || state.phase != CallPhase.ACTIVE || sdp.isEmpty()) return
+        val pc = peerConnection ?: return
+        _callState.value = state.copy(
+            video = true,
+            videoEnabled = true,
+            speakerOn = true,
+            incomingUpgradeRequest = false
+        )
+        applyAudioRoute(true)
+        startCallService()
+        startLocalVideo(pc)
+        val offer = SessionDescription(SessionDescription.Type.OFFER, sdp)
+        pc.setRemoteDescription(object : SimpleSdpObserver() {
+            override fun onSetSuccess() {
+                onMain {
+                    remoteDescriptionSet = true
+                    flushPendingCandidates(pc)
+                    pc.createAnswer(object : SimpleSdpObserver() {
+                        override fun onCreateSuccess(answer: SessionDescription?) {
+                            if (answer == null) return
+                            pc.setLocalDescription(object : SimpleSdpObserver() {
+                                override fun onSetSuccess() {
+                                    onMain {
+                                        applyVideoBitrate(pc)
+                                        container.chatRepository.sendCallSignal(
+                                            "call_upgrade_answer",
+                                            JSONObject()
+                                                .put("call_id", callId)
+                                                .put("sdp", answer.description)
+                                        )
+                                    }
+                                }
+                            }, answer)
+                        }
+                    }, sdpConstraints())
+                }
+            }
+
+            override fun onSetFailure(error: String?) {
+                onMain { toast("Could not switch to video") }
+            }
+        }, offer)
     }
 
     private fun renegotiateOffer(pc: PeerConnection, callId: String) {
@@ -700,46 +807,43 @@ class CallManager(private val container: AppContainer) {
                 }
             }
 
+            "call_upgrade_request" -> {
+                val callId = payload.optString("call_id")
+                val state = _callState.value ?: return
+                if (state.callId != callId || state.phase != CallPhase.ACTIVE || state.video) return
+                _callState.value = state.copy(incomingUpgradeRequest = true)
+            }
+
+            "call_upgrade_accept" -> {
+                val callId = payload.optString("call_id")
+                val state = _callState.value ?: return
+                if (state.callId != callId || state.phase != CallPhase.ACTIVE ||
+                    !state.outgoingUpgradePending
+                ) return
+                startAcceptedVideoUpgrade(callId)
+            }
+
+            "call_upgrade_decline" -> {
+                val callId = payload.optString("call_id")
+                val state = _callState.value ?: return
+                if (state.callId != callId) return
+                _callState.value = state.copy(outgoingUpgradePending = false)
+                toast("Video call declined")
+            }
+
             "call_upgrade" -> {
                 val callId = payload.optString("call_id")
                 val sdp = payload.optString("sdp")
                 val state = _callState.value ?: return
                 if (state.callId != callId || state.phase != CallPhase.ACTIVE || sdp.isEmpty()) return
-                val pc = peerConnection ?: return
-                _callState.value = state.copy(video = true, videoEnabled = true, speakerOn = true)
-                applyAudioRoute(true)
-                startCallService()
-                startLocalVideo(pc)
-                val offer = SessionDescription(SessionDescription.Type.OFFER, sdp)
-                pc.setRemoteDescription(object : SimpleSdpObserver() {
-                    override fun onSetSuccess() {
-                        onMain {
-                            remoteDescriptionSet = true
-                            flushPendingCandidates(pc)
-                            pc.createAnswer(object : SimpleSdpObserver() {
-                                override fun onCreateSuccess(answer: SessionDescription?) {
-                                    if (answer == null) return
-                                    pc.setLocalDescription(object : SimpleSdpObserver() {
-                                        override fun onSetSuccess() {
-                                            onMain {
-                                                container.chatRepository.sendCallSignal(
-                                                    "call_upgrade_answer",
-                                                    JSONObject()
-                                                        .put("call_id", callId)
-                                                        .put("sdp", answer.description)
-                                                )
-                                            }
-                                        }
-                                    }, answer)
-                                }
-                            }, sdpConstraints())
-                        }
-                    }
-
-                    override fun onSetFailure(error: String?) {
-                        onMain { toast("Could not switch to video") }
-                    }
-                }, offer)
+                if (upgradeAcceptedForCallId == callId) {
+                    processVideoUpgradeOffer(callId, sdp)
+                } else {
+                    // Offer without a consent handshake (e.g. an older client):
+                    // still ask the user before turning on this camera.
+                    pendingUpgradeOfferSdp = sdp
+                    _callState.value = state.copy(incomingUpgradeRequest = true)
+                }
             }
 
             "call_upgrade_answer" -> {
@@ -1419,9 +1523,16 @@ class CallManager(private val container: AppContainer) {
 
     private fun logCallEnd(state: CallUiState, reason: String) {
         runCatching {
-            val answered = state.phase == CallPhase.ACTIVE ||
-                state.phase == CallPhase.CONNECTING ||
-                state.connectedAtMs != null
+            val unansweredReasons = setOf(
+                "no_answer", "cancelled", "declined", "busy", "unavailable",
+                "permission_denied", "answered_elsewhere",
+                "failed", "no_connection", "connection_lost"
+            )
+            val answered = reason !in unansweredReasons && (
+                state.phase == CallPhase.ACTIVE ||
+                    state.phase == CallPhase.CONNECTING ||
+                    state.connectedAtMs != null
+                )
             val answeredElsewhere = !state.outgoing &&
                 state.phase == CallPhase.INCOMING &&
                 reason == "answered_elsewhere"
@@ -1470,6 +1581,8 @@ class CallManager(private val container: AppContainer) {
         resetMedia()
         resetAudioRoute()
         pendingOfferSdp = null
+        pendingUpgradeOfferSdp = null
+        upgradeAcceptedForCallId = null
         acceptWhenOfferArrives = false
         if (_callState.value?.callId == callId) {
             _callState.value = null

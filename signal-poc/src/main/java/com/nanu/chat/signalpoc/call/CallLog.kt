@@ -41,6 +41,7 @@ data class CallLogEntry(
             "busy" -> "Line busy"
             "unavailable" -> "Unavailable"
             "permission_denied" -> "Permission denied"
+            "failed", "no_connection", "connection_lost" -> "Call failed"
             else -> "Tap to call back"
         }
     }

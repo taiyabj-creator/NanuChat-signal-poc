@@ -262,6 +262,7 @@ import com.nanu.chat.signalpoc.ui.util.formatClock
 import com.nanu.chat.signalpoc.ui.util.formatDayHeader
 import com.nanu.chat.signalpoc.ui.util.formatFullStamp
 import com.nanu.chat.signalpoc.ui.util.formatLastSeen
+import com.nanu.chat.signalpoc.ui.util.toEpochMillis
 import com.nanu.chat.signalpoc.ui.util.LinkMetadata
 import com.nanu.chat.signalpoc.ui.util.loadAvatarBytes
 import com.nanu.chat.signalpoc.ui.util.LocationSharing
@@ -1062,7 +1063,14 @@ fun ChatScreen(
             .any { it.message.outgoing }
 
         if (!didInitialScroll) {
-            listState.scrollToItem(items.lastIndex)
+            // Opening a chat always lands on the newest item. Wait a beat for
+            // the LazyColumn to measure the full history first; otherwise the
+            // scroll can be dropped and the screen stays at the top.
+            followLatest = true
+            delay(60)
+            runCatching { listState.scrollToItem(items.lastIndex) }
+            delay(30)
+            runCatching { listState.scrollToItem(items.lastIndex) }
             didInitialScroll = true
         } else if (addedOutgoing || followLatest) {
             // The newest message must end up above the composer whether the
@@ -2637,7 +2645,8 @@ private fun buildChatItemsWithRunPositions(
         val takeMessage = when {
             call == null -> true
             message == null -> false
-            else -> message.timestamp <= call.timestamp
+            // Chat rows use epoch seconds while call logs store epoch millis.
+            else -> toEpochMillis(message.timestamp) <= call.timestamp
         }
         if (takeMessage && message != null) {
             addHeaderIfNeeded(message.timestamp)
@@ -2915,8 +2924,8 @@ private fun MessageBubble(
     // screen edge: a short right-aligned "Hey" has only ~40-60dp of travel
     // before the finger reaches the edge, so a 64dp bar made own messages feel
     // un-swipeable.
-    val dragThreshold = 32.dp
-    val maxSwipe = 96.dp
+    val dragThreshold = 64.dp
+    val maxSwipe = 120.dp
     val density = LocalDensity.current
     val thresholdPx = with(density) { dragThreshold.toPx() }
     val maxSwipePx = with(density) { maxSwipe.toPx() }

@@ -26,6 +26,7 @@ import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -33,6 +34,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -67,12 +69,14 @@ import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -89,6 +93,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -162,6 +168,13 @@ class CallActivity : FragmentActivity() {
         }
     }
 
+    private val upgradeCameraLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) container.callManager.acceptVideoUpgrade()
+        else container.callManager.declineVideoUpgrade()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureWindow()
@@ -201,6 +214,14 @@ class CallActivity : FragmentActivity() {
                     palette = palette,
                     inPip = inPipState.value,
                     onRequestAnswer = { state, cameraOn -> handleAnswerRequest(state, cameraOn) },
+                    onAcceptUpgrade = {
+                        if (hasPermission(Manifest.permission.CAMERA)) {
+                            container.callManager.acceptVideoUpgrade()
+                        } else {
+                            upgradeCameraLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    },
+                    onDeclineUpgrade = { container.callManager.declineVideoUpgrade() },
                     onMinimise = { if (!enterCallPip()) finish() },
                     onCloseScreen = { finish() }
                 )
@@ -386,6 +407,8 @@ private fun CallScreen(
     palette: CallPalette,
     inPip: Boolean,
     onRequestAnswer: (CallUiState, Boolean) -> Unit,
+    onAcceptUpgrade: () -> Unit,
+    onDeclineUpgrade: () -> Unit,
     onMinimise: () -> Unit,
     onCloseScreen: () -> Unit
 ) {
@@ -397,6 +420,22 @@ private fun CallScreen(
         return
     }
     val s = state!!
+    if (s.incomingUpgradeRequest) {
+        AlertDialog(
+            onDismissRequest = onDeclineUpgrade,
+            title = { Text("Switch to video call?") },
+            text = { Text("${s.peerName} wants to switch to a video call.") },
+            confirmButton = {
+                TextButton(onClick = onAcceptUpgrade) { Text("Accept") }
+            },
+            dismissButton = {
+                TextButton(onClick = onDeclineUpgrade) { Text("Decline") }
+            },
+            containerColor = palette.sheet,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary
+        )
+    }
     if (inPip) {
         PipCallContent(manager = manager, palette = palette, state = s)
         return
@@ -405,12 +444,26 @@ private fun CallScreen(
     val context = LocalContext.current
     var showMore by remember { mutableStateOf(false) }
     var localFullScreen by remember { mutableStateOf(false) }
+    var videoChromeVisible by remember(s.callId) { mutableStateOf(true) }
+    var selfControlsVisible by remember(s.callId) { mutableStateOf(false) }
+    var selfControlsTick by remember(s.callId) { mutableStateOf(0) }
+    val selfScale by animateFloatAsState(
+        targetValue = if (selfControlsVisible) 1.12f else 1f,
+        label = "selfViewScale"
+    )
+    LaunchedEffect(selfControlsVisible, selfControlsTick) {
+        if (selfControlsVisible) {
+            delay(2600)
+            selfControlsVisible = false
+        }
+    }
 
     val activeStyle = s.phase == CallPhase.ACTIVE || s.phase == CallPhase.CONNECTING
     val remoteVideoVisible = s.video && activeStyle
     val outgoingVideoVisible = s.video && s.videoEnabled && s.phase == CallPhase.OUTGOING
     val localFull = remoteVideoVisible && localFullScreen && s.videoEnabled
     val anyVideoLayer = remoteVideoVisible || outgoingVideoVisible
+    val videoChromeVisibleNow = !(s.video && activeStyle) || videoChromeVisible
 
     BoxWithConstraints(
         modifier = Modifier
@@ -418,13 +471,14 @@ private fun CallScreen(
             .background(if (anyVideoLayer) ComposeColor(0xFF0B141A) else palette.background)
     ) {
         val density = LocalDensity.current
-        val pipWidthPx = with(density) { 104.dp.toPx() }
-        val pipHeightPx = with(density) { 150.dp.toPx() }
+        val pipWidthPx = with(density) { 112.dp.toPx() }
+        val pipHeightPx = with(density) { 156.dp.toPx() }
         val pipDefault = remember {
             Offset(
-                (constraints.maxWidth - pipWidthPx - with(density) { 12.dp.toPx() })
+                (constraints.maxWidth - pipWidthPx - with(density) { 14.dp.toPx() })
                     .coerceAtLeast(0f),
-                with(density) { 110.dp.toPx() }
+                (constraints.maxHeight - pipHeightPx - with(density) { 104.dp.toPx() })
+                    .coerceAtLeast(0f)
             )
         }
         val pipPosition = remember { mutableStateOf<Offset?>(null) }
@@ -460,7 +514,7 @@ private fun CallScreen(
             )
         }
 
-        if (anyVideoLayer) {
+        if (anyVideoLayer && videoChromeVisibleNow) {
             // WhatsApp's top readability scrim over live camera video.
             Box(
                 modifier = Modifier
@@ -496,6 +550,20 @@ private fun CallScreen(
             }
         }
 
+        // Single tap on the live video toggles the call chrome (menus/self-view).
+        if (s.video && activeStyle) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(s.callId) {
+                        detectTapGestures {
+                            videoChromeVisible = !videoChromeVisible
+                            selfControlsVisible = false
+                        }
+                    }
+            )
+        }
+
         if (s.phase == CallPhase.INCOMING) {
             IncomingContent(
                 state = s,
@@ -513,14 +581,16 @@ private fun CallScreen(
                     .fillMaxSize()
                     .statusBarsPadding()
             ) {
-                CallHeader(
-                    state = s,
-                    palette = palette,
-                    overVideo = anyVideoLayer,
-                    onMinimise = { haptic.key(); onMinimise() },
-                    onSwitchCamera = { haptic.key(); manager.switchCamera() },
-                    onMessage = { haptic.key(); onMinimise() }
-                )
+                if (videoChromeVisibleNow) {
+                    CallHeader(
+                        state = s,
+                        palette = palette,
+                        overVideo = anyVideoLayer,
+                        onMinimise = { haptic.key(); onMinimise() },
+                        onSwitchCamera = { haptic.key(); manager.switchCamera() },
+                        onMessage = { haptic.key(); onMinimise() }
+                    )
+                }
 
                 when (s.phase) {
                     CallPhase.OUTGOING -> {
@@ -581,14 +651,16 @@ private fun CallScreen(
                             // WhatsApp's active video call keeps the remote video
                             // full-screen and floats five icon-only controls over it.
                             Spacer(Modifier.weight(1f))
-                            VideoActiveControls(
-                                state = s,
-                                onSpeaker = { haptic.key(); manager.toggleSpeaker() },
-                                onVideo = { haptic.key(); manager.toggleVideo() },
-                                onMute = { haptic.key(); manager.toggleMute() },
-                                onMore = { haptic.key(); showMore = true },
-                                onEnd = { haptic.key(); manager.hangup() }
-                            )
+                            if (videoChromeVisibleNow) {
+                                VideoActiveControls(
+                                    state = s,
+                                    onSpeaker = { haptic.key(); manager.toggleSpeaker() },
+                                    onVideo = { haptic.key(); manager.toggleVideo() },
+                                    onMute = { haptic.key(); manager.toggleMute() },
+                                    onMore = { haptic.key(); showMore = true },
+                                    onEnd = { haptic.key(); manager.hangup() }
+                                )
+                            }
                         }
                     }
 
@@ -597,8 +669,9 @@ private fun CallScreen(
             }
         }
 
-        // Draggable self-view: tap to swap it full-screen, drag it anywhere.
-        if (s.video && activeStyle) {
+        // Draggable self-view. Single tap enlarges it briefly and reveals the
+        // flip-camera control; double-tap swaps it with the remote view.
+        if (s.video && activeStyle && videoChromeVisibleNow) {
             val pipShape = RoundedCornerShape(14.dp)
             Box(
                 modifier = Modifier
@@ -609,8 +682,13 @@ private fun CallScreen(
                             currentPipPos.y.roundToInt()
                         )
                     }
-                    .width(104.dp)
-                    .height(150.dp)
+                    .width(112.dp)
+                    .height(156.dp)
+                    .graphicsLayer {
+                        scaleX = selfScale
+                        scaleY = selfScale
+                        transformOrigin = TransformOrigin(0.5f, 0.5f)
+                    }
                     .clip(pipShape)
                     .background(ComposeColor(0xFF20272B))
                     .border(1.dp, ComposeColor(0x33FFFFFF), pipShape)
@@ -624,7 +702,10 @@ private fun CallScreen(
                     .pointerInput(constraints.maxWidth, constraints.maxHeight) {
                         var startLocal: Offset? = null
                         detectDragGestures(
-                            onDragStart = { pos -> startLocal = pos },
+                            onDragStart = { pos ->
+                                startLocal = pos
+                                selfControlsVisible = false
+                            },
                             onDrag = { change, _ ->
                                 change.consume()
                                 val start = startLocal
@@ -640,10 +721,24 @@ private fun CallScreen(
                             onDragCancel = { startLocal = null }
                         )
                     }
-                    .clickable(role = Role.Button) {
-                        if (s.videoEnabled) {
-                            localFullScreen = !localFullScreen
-                        }
+                    .pointerInput(s.videoEnabled, localFull) {
+                        detectTapGestures(
+                            onTap = {
+                                if (localFull) {
+                                    localFullScreen = false
+                                    selfControlsVisible = false
+                                } else if (s.videoEnabled) {
+                                    selfControlsVisible = !selfControlsVisible
+                                    if (selfControlsVisible) selfControlsTick++
+                                }
+                            },
+                            onDoubleTap = {
+                                if (s.videoEnabled) {
+                                    localFullScreen = !localFullScreen
+                                    selfControlsVisible = false
+                                }
+                            }
+                        )
                     }
             ) {
                 if (localFull) {
@@ -654,6 +749,30 @@ private fun CallScreen(
                         state = s,
                         modifier = Modifier.fillMaxSize()
                     )
+                    if (selfControlsVisible && s.videoEnabled) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(ComposeColor(0x99000000))
+                                .semantics { contentDescription = "Flip camera" }
+                                .clickable(role = Role.Button) {
+                                    haptic.key()
+                                    manager.switchCamera()
+                                    selfControlsTick++
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Cameraswitch,
+                                contentDescription = null,
+                                tint = ComposeColor.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1213,8 +1332,7 @@ private fun CallHeader(
     onMessage: () -> Unit
 ) {
     val activeStyle = state.phase == CallPhase.ACTIVE || state.phase == CallPhase.CONNECTING
-    val showSwitchCamera = state.video &&
-        (state.phase == CallPhase.ACTIVE || state.phase == CallPhase.CONNECTING || state.phase == CallPhase.OUTGOING)
+    val showSwitchCamera = state.video && state.phase == CallPhase.OUTGOING
     val showMessage = !showSwitchCamera && activeStyle
 
     val titleColor = if (overVideo) ComposeColor.White else palette.textPrimary
@@ -1563,7 +1681,10 @@ private fun VideoActiveControls(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 26.dp, end = 26.dp, bottom = 30.dp),
+            .padding(start = 14.dp, end = 14.dp, bottom = 18.dp)
+            .clip(RoundedCornerShape(34.dp))
+            .background(ComposeColor(0xE612181C))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {

@@ -19,5 +19,9 @@ data class CallUiState(
     val speakerOn: Boolean = false,
     val videoEnabled: Boolean = true,
     val frontCamera: Boolean = true,
-    val connectedAtMs: Long? = null
+    val connectedAtMs: Long? = null,
+    /** The peer asked to switch this voice call to video. */
+    val incomingUpgradeRequest: Boolean = false,
+    /** We asked the peer to switch and are waiting for their answer. */
+    val outgoingUpgradePending: Boolean = false
 )

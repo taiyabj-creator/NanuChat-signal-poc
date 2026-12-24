@@ -1700,7 +1700,9 @@ class ChatRepository(private val container: AppContainer) {
                         "call_incoming", "call_answer", "call_ice",
                         "call_decline", "call_busy", "call_end",
                         "call_ended", "call_unavailable",
-                        "call_upgrade", "call_upgrade_answer" -> {
+                        "call_upgrade", "call_upgrade_answer",
+                        "call_upgrade_request", "call_upgrade_accept",
+                        "call_upgrade_decline" -> {
                             container.callManager.onSignal(type, payload)
                         }
                         "typing" -> {
