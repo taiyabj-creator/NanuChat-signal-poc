@@ -1649,6 +1649,13 @@ class ChatRepository(private val container: AppContainer) {
         }
     }
 
+    /** Sends one call-signalling frame on the live socket. */
+    fun sendCallSignal(type: String, payload: JSONObject): Boolean {
+        val client = ws ?: return false
+        if (!client.isOpen()) return false
+        return client.send(type, payload)
+    }
+
     private fun connectSocket() {
         ws?.stop()
         val client = WsClient(
@@ -1689,6 +1696,12 @@ class ChatRepository(private val container: AppContainer) {
                         "history_synced" -> scope.launch { syncHistory(force = true) }
                         "history_request" -> scope.launch {
                             backfillHistoryForRequester(payload.optString("requester_device_id"))
+                        }
+                        "call_incoming", "call_answer", "call_ice",
+                        "call_decline", "call_busy", "call_end",
+                        "call_ended", "call_unavailable",
+                        "call_upgrade", "call_upgrade_answer" -> {
+                            container.callManager.onSignal(type, payload)
                         }
                         "typing" -> {
                             val typing = payload.optBoolean("typing", false)

@@ -41,11 +41,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.nanu.chat.signalpoc.data.AttachmentEnvelope
 import com.nanu.chat.signalpoc.data.AttachmentFiles
 import com.nanu.chat.signalpoc.data.ChatMessageEntity
@@ -94,6 +96,23 @@ fun VideoPlaybackDialog(
     ) {
         DisposableEffect(Unit) {
             onDispose { runCatching { player?.stopPlayback() } }
+        }
+        // View-once videos are protected from screenshots/screen capture too.
+        val dialogView = LocalView.current
+        DisposableEffect(meta?.viewOnce) {
+            val provider = dialogView as? DialogWindowProvider
+                ?: dialogView.parent as? DialogWindowProvider
+            val window = provider?.window
+            if (meta?.viewOnce == true) {
+                window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            onDispose {
+                if (meta?.viewOnce == true) {
+                    window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
         }
         Box(
             modifier = Modifier

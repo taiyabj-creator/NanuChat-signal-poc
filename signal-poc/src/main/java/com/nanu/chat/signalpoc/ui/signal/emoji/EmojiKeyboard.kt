@@ -393,7 +393,12 @@ fun EmojiKeyboard(
     val index = catalog.all
       .flatMap { cell -> cell.variants.map { variant -> normalizeEmoji(variant) to cell } }
       .toMap()
-    recents.mapNotNull { index[normalizeEmoji(it)] }
+    val seen = mutableSetOf<String>()
+    recents.mapNotNull { raw ->
+      val cell = index[normalizeEmoji(raw)] ?: return@mapNotNull null
+      val key = "${cell.sprite}/${cell.row}/${cell.column}"
+      if (seen.add(key)) cell else null
+    }
   }
 
   var tab by remember { mutableStateOf(EmojiTab.Emoji) }
@@ -653,7 +658,10 @@ private fun EmojiGrid(
     modifier = Modifier.fillMaxSize(),
     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
   ) {
-    items(cells) { cell ->
+    items(
+      cells,
+      key = { cell -> "${cell.sprite}/${cell.row}/${cell.column}" }
+    ) { cell ->
       EmojiTapTarget(
         cell = cell,
         sheets = sheets,

@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -25,9 +26,10 @@ import com.nanu.chat.signalpoc.ui.theme.LocalNanuPalette
 import com.nanu.chat.signalpoc.ui.theme.Mint
 import com.nanu.chat.signalpoc.ui.theme.MistMuted
 
-/** The two top-level destinations reachable from the bottom bar. */
+/** The top-level destinations reachable from the bottom bar. */
 enum class BottomTab(val label: String, val icon: ImageVector) {
     CHATS("Chats", Icons.Filled.Email),
+    CALLS("Calls", Icons.Filled.Call),
     SETTINGS("Settings", Icons.Filled.Settings)
 }
 

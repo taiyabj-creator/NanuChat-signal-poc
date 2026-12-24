@@ -29,21 +29,21 @@ class WaHaptics(private val view: View) {
 
     /** Subtle selection tick. */
     fun tick() {
-        if (enabled()) perform(HapticFeedbackConstants.CLOCK_TICK, 8L)
+        if (enabled()) perform(HapticFeedbackConstants.CLOCK_TICK, 16L, 150)
     }
 
     /** Action tap (send, attachment, long-press). */
     fun key() {
-        if (enabled()) perform(HapticFeedbackConstants.VIRTUAL_KEY, 12L)
+        if (enabled()) perform(HapticFeedbackConstants.VIRTUAL_KEY, 22L, 190)
     }
 
     fun longPress() {
-        if (enabled()) perform(HapticFeedbackConstants.LONG_PRESS, 20L)
+        if (enabled()) perform(HapticFeedbackConstants.LONG_PRESS, 32L, 220)
     }
 
     /** Continuous gesture segment tick. */
     fun segment() {
-        if (enabled()) perform(SEGMENT_FREQUENT_TICK, 6L)
+        if (enabled()) perform(SEGMENT_FREQUENT_TICK, 12L, 130)
     }
 
     /**
@@ -51,7 +51,7 @@ class WaHaptics(private val view: View) {
      * is off, like WhatsApp acknowledging a reaction on someone's message.
      */
     fun reaction() {
-        perform(HapticFeedbackConstants.VIRTUAL_KEY, 14L, compulsory = true)
+        perform(HapticFeedbackConstants.VIRTUAL_KEY, 24L, 210, compulsory = true)
     }
 
     /**
@@ -60,14 +60,22 @@ class WaHaptics(private val view: View) {
      * reply.
      */
     fun swipeReply() {
-        perform(SEGMENT_FREQUENT_TICK, 12L, compulsory = true)
+        perform(SEGMENT_FREQUENT_TICK, 20L, 180, compulsory = true)
     }
 
-    private fun perform(constant: Int, fallbackMs: Long, compulsory: Boolean = false) {
-        val ok = runCatching {
+    private fun perform(
+        constant: Int,
+        fallbackMs: Long,
+        amplitude: Int,
+        compulsory: Boolean = false
+    ) {
+        // The platform haptic constants are very faint on several OEM ROMs
+        // (especially ColorOS/Realme). Drive the vibrator directly with a
+        // slightly stronger one-shot first, and only fall back to the view
+        // haptic constant when the device exposes no controllable vibrator.
+        if (vibrate(fallbackMs, amplitude)) return
+        runCatching {
             if (compulsory) {
-                // Ignore the system touch-haptics switch for the cues that must
-                // always be felt. The constant fallback covers older APIs.
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
                     view.performHapticFeedback(
                         constant,
@@ -79,17 +87,15 @@ class WaHaptics(private val view: View) {
             } else {
                 view.performHapticFeedback(constant)
             }
-        }.getOrDefault(false)
-        if (!ok) vibrate(fallbackMs)
+        }
     }
 
     /**
-     * Direct vibrator fallback for devices where View.performHapticFeedback
-     * is a no-op (some OEM builds on Android 10/13) or returns false for an
-     * unknown constant. Requires android.permission.VIBRATE.
+     * Direct vibrator path. The amplitude is intentionally above the tiny
+     * system clock-tick so taps feel like WhatsApp on this hardware.
      */
-    private fun vibrate(ms: Long) {
-        runCatching {
+    private fun vibrate(ms: Long, amplitude: Int): Boolean {
+        return runCatching {
             val context = view.context.applicationContext
             val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val manager =
@@ -99,16 +105,20 @@ class WaHaptics(private val view: View) {
                 @Suppress("DEPRECATION")
                 context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             }
-            if (vibrator == null || !vibrator.hasVibrator()) return
+            if (vibrator == null || !vibrator.hasVibrator()) return false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator.vibrate(
-                    VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE)
-                )
+                val level = if (vibrator.hasAmplitudeControl()) {
+                    amplitude.coerceIn(1, 255)
+                } else {
+                    VibrationEffect.DEFAULT_AMPLITUDE
+                }
+                vibrator.vibrate(VibrationEffect.createOneShot(ms, level))
             } else {
                 @Suppress("DEPRECATION")
                 vibrator.vibrate(ms)
             }
-        }
+            true
+        }.getOrDefault(false)
     }
 
     private companion object {

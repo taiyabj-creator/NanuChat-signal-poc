@@ -174,6 +174,21 @@ class NanuFirebaseMessagingService : FirebaseMessagingService() {
                 }
                 showNotification(peerId, getSenderName(peerId), body, 1)
             }
+            "call_incoming" -> {
+                val callId = data["call_id"].orEmpty()
+                val fromId = senderId?.toLongOrNull()
+                if (callId.isEmpty() || fromId == null) {
+                    Log.w(TAG, "call_incoming without usable call_id/sender_id")
+                    return
+                }
+                val app = applicationContext as? NanuChatApp ?: return
+                if (!app.container.api.hasSession()) return
+                val video = data["video"] == "true"
+                app.container.callManager.onPushIncoming(callId, fromId, video)
+                // The SDP offer is delivered over the WebSocket; reconnect so
+                // the server replays the still-ringing call to this device.
+                app.container.chatRepository.start()
+            }
             else -> Log.w(TAG, "Unknown FCM message type: $type")
         }
     }

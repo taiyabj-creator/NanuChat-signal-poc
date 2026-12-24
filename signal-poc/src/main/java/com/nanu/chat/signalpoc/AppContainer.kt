@@ -6,6 +6,8 @@ import android.util.Log
 import com.google.android.gms.tasks.Tasks
 import com.google.firebase.messaging.FirebaseMessaging
 import com.nanu.chat.signalpoc.backup.BackupManager
+import com.nanu.chat.signalpoc.call.CallLogStore
+import com.nanu.chat.signalpoc.call.CallManager
 import com.nanu.chat.signalpoc.crypto.SignalManager
 import com.nanu.chat.signalpoc.data.AvatarStore
 import com.nanu.chat.signalpoc.data.ChatDatabase
@@ -248,6 +250,12 @@ class AppContainer(context: Context) {
     /** Shared sync loop for every Compose screen. */
     val chatRepository: ChatRepository by lazy { ChatRepository(this) }
 
+    /** One-to-one voice/video calls over WebRTC, signalled on the chat socket. */
+    val callManager: CallManager by lazy { CallManager(this) }
+
+    /** Local call history shown in chats and the Calls tab. */
+    val callLogStore: CallLogStore by lazy { CallLogStore(appContext, userId()) }
+
     /** Profile picture cache shared by Settings, the list and the chat header. */
     val avatars: AvatarStore by lazy { AvatarStore(appContext, api) { userId() } }
 
@@ -320,6 +328,9 @@ class AppContainer(context: Context) {
             backgroundStopJob?.cancel()
             backgroundStopJob = scope.launch {
                 delay(2000L)
+                // An active call still needs the socket (signalling, hangup
+                // frames and call-state cleanup on the server).
+                if (callManager.isCallActive()) return@launch
                 runCatching { chatRepository.stop() }
                     .onFailure { Log.w(TAG, "background socket stop failed", it) }
             }
@@ -329,6 +340,9 @@ class AppContainer(context: Context) {
     /** True when that exact conversation is open and the app is in front. */
     fun isConversationActive(peerId: Long): Boolean =
         startedActivities > 0 && activePeerId == peerId
+
+    /** True while any activity of the app is started (foreground). */
+    fun isAppInForeground(): Boolean = startedActivities > 0
 
     fun userId(): Long = prefs.getLong(KEY_USER_ID, 0L)
 

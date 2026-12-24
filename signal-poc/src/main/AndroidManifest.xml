@@ -11,6 +11,16 @@
     <!-- Voice notes: microphone capture only; audio never leaves the device
          unencrypted. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Voice/video calls: foreground call service, audio routing, full-screen
+         incoming-call notification and screen wake during a call. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <!-- Legacy gallery writes (Pictures/NanuChat). API 29+ uses MediaStore. -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
@@ -37,6 +47,7 @@
         android:name="android.permission.USE_FINGERPRINT"
         android:maxSdkVersion="28" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
         android:name=".NanuChatApp"
@@ -89,6 +100,26 @@
             android:exported="false"
             android:theme="@style/Theme.NanuChat.Camera"
             android:windowSoftInputMode="adjustResize" />
+
+        <!-- Voice/video call screen. showWhenLocked/turnScreenOn let it appear
+             over the lock screen from the incoming-call full-screen intent. -->
+        <activity
+            android:name=".ui.screen.CallActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|uiMode"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:theme="@style/Theme.NanuChat.Call" />
+
+        <!-- Keeps an active call alive while the user leaves the call screen. -->
+        <service
+            android:name=".call.CallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|camera" />
 
         <!-- Separate-process bridge used to relaunch the app after a staged
              backup restore (the main process exits first). -->

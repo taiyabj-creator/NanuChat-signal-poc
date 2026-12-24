@@ -95,6 +95,7 @@ import com.nanu.chat.signalpoc.ui.vm.ConversationsViewModel
 fun ConversationsScreen(
     viewModel: ConversationsViewModel,
     onOpenChat: (peerId: Long, name: String) -> Unit,
+    onOpenCalls: () -> Unit,
     onOpenSettings: () -> Unit,
     onSignedOut: () -> Unit
 ) {
@@ -160,7 +161,13 @@ fun ConversationsScreen(
         bottomBar = {
             NanuBottomBar(
                 selected = BottomTab.CHATS,
-                onSelect = { tab -> if (tab == BottomTab.SETTINGS) onOpenSettings() }
+                onSelect = { tab ->
+                    when (tab) {
+                        BottomTab.CALLS -> onOpenCalls()
+                        BottomTab.SETTINGS -> onOpenSettings()
+                        BottomTab.CHATS -> Unit
+                    }
+                }
             )
         }
     ) { padding ->

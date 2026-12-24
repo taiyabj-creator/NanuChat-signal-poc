@@ -10,6 +10,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.nanu.chat.signalpoc.AppContainer
+import com.nanu.chat.signalpoc.ui.screen.CallsScreen
 import com.nanu.chat.signalpoc.ui.screen.ChatScreen
 import com.nanu.chat.signalpoc.ui.screen.ConversationsScreen
 import com.nanu.chat.signalpoc.ui.screen.LoginScreen
@@ -26,6 +27,7 @@ import kotlinx.coroutines.withContext
 object Routes {
     const val LOGIN = "login"
     const val CONVERSATIONS = "conversations"
+    const val CALLS = "calls"
     const val SETTINGS = "settings"
     const val CHAT_PATTERN = "chat/{peerId}?name={name}&draft={draft}"
 
@@ -110,6 +112,9 @@ fun NanuNavHost(
                 onOpenChat = { peerId, name ->
                     navController.navigate(Routes.chat(peerId, name))
                 },
+                onOpenCalls = {
+                    navController.navigate(Routes.CALLS) { launchSingleTop = true }
+                },
                 onOpenSettings = {
                     navController.navigate(Routes.SETTINGS) { launchSingleTop = true }
                 },
@@ -118,6 +123,23 @@ fun NanuNavHost(
                         popUpTo(navController.graph.id) { inclusive = true }
                         launchSingleTop = true
                     }
+                }
+            )
+        }
+
+        composable(Routes.CALLS) {
+            CallsScreen(
+                container = container,
+                onOpenChat = { peerId, name ->
+                    navController.navigate(Routes.chat(peerId, name))
+                },
+                onOpenChats = {
+                    if (!navController.popBackStack(Routes.CONVERSATIONS, false)) {
+                        navController.navigate(Routes.CONVERSATIONS) { launchSingleTop = true }
+                    }
+                },
+                onOpenSettings = {
+                    navController.navigate(Routes.SETTINGS) { launchSingleTop = true }
                 }
             )
         }
@@ -134,6 +156,9 @@ fun NanuNavHost(
                     if (!navController.popBackStack(Routes.CONVERSATIONS, false)) {
                         navController.navigate(Routes.CONVERSATIONS) { launchSingleTop = true }
                     }
+                },
+                onOpenCalls = {
+                    navController.navigate(Routes.CALLS) { launchSingleTop = true }
                 },
                 onSignedOut = {
                     navController.navigate(Routes.LOGIN) {

@@ -3,6 +3,7 @@ package com.nanu.chat.signalpoc.ui.vm
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nanu.chat.signalpoc.AppContainer
+import com.nanu.chat.signalpoc.call.CallLogEntry
 import com.nanu.chat.signalpoc.data.AttachmentCrypto
 import com.nanu.chat.signalpoc.data.AttachmentFiles
 import com.nanu.chat.signalpoc.data.ChatMessageEntity
@@ -224,6 +225,11 @@ class ChatViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = ChatUiState.Loading
     )
+
+    /** Local call history entries for this peer (shown as call bubbles). */
+    val callLogs: StateFlow<List<CallLogEntry>> = container.callLogStore.entries
+        .map { list -> list.filter { it.peerId == peerId } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /**
      * Active-conversation suppression lives here, tied to the screen's

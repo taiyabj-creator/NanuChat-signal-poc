@@ -68,6 +68,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material.icons.filled.PhoneMissed
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
@@ -164,6 +168,7 @@ import androidx.compose.ui.layout.AlignmentLine
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LastBaseline
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -194,6 +199,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nanu.chat.signalpoc.call.CallLogEntry
 import com.nanu.chat.signalpoc.data.AttachmentEnvelope
 import com.nanu.chat.signalpoc.data.ChatMessageEntity
 import com.nanu.chat.signalpoc.data.SpecialMessage
@@ -394,13 +400,16 @@ fun ChatScreen(
     val ready = state as? ChatUiState.Ready
     val peerName = ready?.peerName ?: "Conversation"
     val messages = ready?.messages.orEmpty()
+    val callLogs by viewModel.callLogs.collectAsStateWithLifecycle()
     // WhatsApp's unread divider: snapshot the incoming messages that were still
     // unread when this screen opened, then mark them read. The divider sits
     // above the first of those messages until the user sends something.
     var unreadAnchorId by remember { mutableStateOf<Long?>(null) }
     var unreadCount by remember { mutableIntStateOf(0) }
     var unreadInitialized by remember { mutableStateOf(false) }
-    val baseItems = remember(messages) { buildChatItemsWithRunPositions(messages) }
+    val baseItems = remember(messages, callLogs) {
+        buildChatItemsWithRunPositions(messages, callLogs)
+    }
     val items = remember(baseItems, unreadAnchorId, unreadCount) {
         val anchor = unreadAnchorId
         if (anchor == null || unreadCount <= 0) {
@@ -571,8 +580,53 @@ fun ChatScreen(
     // Change your own picture from the chat screen, like Telegram's profile
     // sheet. The picked image is downscaled before it is uploaded.
     val context = LocalContext.current
-    // Emoji keyboard state: recents persist across launches.
+    var pendingCallVideo by remember { mutableStateOf(false) }
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        if (result.values.all { it }) {
+            val app = context.applicationContext as? com.nanu.chat.signalpoc.NanuChatApp
+            app?.container?.callManager?.startOutgoing(viewModel.peerId, pendingCallVideo)
+        } else {
+            android.widget.Toast.makeText(
+                context,
+                if (pendingCallVideo) "Camera and microphone permissions are required"
+                else "Microphone permission is required",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+    fun startCall(video: Boolean) {
+        pendingCallVideo = video
+        val missing = buildList {
+            if (androidx.core.content.ContextCompat.checkSelfPermission(
+                    context, android.Manifest.permission.RECORD_AUDIO
+                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) add(android.Manifest.permission.RECORD_AUDIO)
+            if (video && androidx.core.content.ContextCompat.checkSelfPermission(
+                    context, android.Manifest.permission.CAMERA
+                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) add(android.Manifest.permission.CAMERA)
+        }
+        if (missing.isEmpty()) {
+            val app = context.applicationContext as? com.nanu.chat.signalpoc.NanuChatApp
+            app?.container?.callManager?.startOutgoing(viewModel.peerId, video)
+        } else {
+            callPermissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+    // Emoji keyboard state: recents persist across launches. The order shown
+    // while the emoji sheet is open is a snapshot, so tapping an emoji never
+    // makes the grid jump under the finger; it rearranges only once the
+    // keyboard closes.
     var recents by remember { mutableStateOf(EmojiRecents.load(context)) }
+    var recentsDirty by remember { mutableStateOf(false) }
+    LaunchedEffect(keyboardController.current) {
+        if (keyboardController.current == null && recentsDirty) {
+            recents = EmojiRecents.load(context)
+            recentsDirty = false
+        }
+    }
     // Sticker "Recents" rail, persisted the same way as emoji recents.
     var stickerRecents by remember {
         mutableStateOf(com.nanu.chat.signalpoc.ui.signal.emoji.StickerRecents.load(context))
@@ -1263,7 +1317,8 @@ fun ChatScreen(
                     recents = recents,
                     onPick = {
                         draft = draft.insertAtCaret(it)
-                        recents = EmojiRecents.record(context, it)
+                        EmojiRecents.record(context, it)
+                        recentsDirty = true
                     },
                     onBackspace = { draft = draft.deleteBeforeCaret() },
                     onSearchFocusChange = { focused ->
@@ -1626,6 +1681,20 @@ fun ChatScreen(
                                 }
                             },
                             actions = {
+                                IconButton(onClick = { startCall(false) }) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Call,
+                                        contentDescription = "Voice call",
+                                        tint = MistMuted
+                                    )
+                                }
+                                IconButton(onClick = { startCall(true) }) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Videocam,
+                                        contentDescription = "Video call",
+                                        tint = MistMuted
+                                    )
+                                }
                                 Box {
                                     IconButton(onClick = { topMenuOpen = true }) {
                                         Icon(
@@ -1875,6 +1944,13 @@ fun ChatScreen(
                                                     )
                                                 }
                                             }
+
+                                            is ChatListItem.CallLog -> CallLogBubble(
+                                                entry = item.entry,
+                                                onCallBack = {
+                                                    startCall(item.entry.video)
+                                                }
+                                            )
 
                                             is ChatListItem.Bubble -> {
                                                 val message = item.message
@@ -2531,22 +2607,48 @@ private sealed interface ChatListItem {
         val message: ChatMessageEntity,
         val runPosition: BubbleRunPosition
     ) : ChatListItem
+    data class CallLog(val entry: CallLogEntry) : ChatListItem
 }
 
-private fun buildChatItemsWithRunPositions(messages: List<ChatMessageEntity>): List<ChatListItem> {
-    // First build basic items with day headers
-    val basicItems = ArrayList<ChatListItem>(messages.size + 2)
+private fun buildChatItemsWithRunPositions(
+    messages: List<ChatMessageEntity>,
+    callLogs: List<CallLogEntry> = emptyList()
+): List<ChatListItem> {
+    // Merge the encrypted message timeline with the local call history so call
+    // bubbles appear in chronological order alongside messages.
+    val timeline = ArrayList<ChatListItem>(messages.size + callLogs.size + 2)
+    val sortedLogs = callLogs.sortedBy { it.timestamp }
+    var mi = 0
+    var ci = 0
     var currentDay = Int.MIN_VALUE
     val bubbleMessages = mutableListOf<ChatMessageEntity>()
 
-    messages.forEach { message ->
-        val key = dayKey(message.timestamp)
+    fun addHeaderIfNeeded(timestamp: Long) {
+        val key = dayKey(timestamp)
         if (key != currentDay) {
-            basicItems += ChatListItem.Header(key, formatDayHeader(message.timestamp))
+            timeline += ChatListItem.Header(key, formatDayHeader(timestamp))
             currentDay = key
         }
-        basicItems += ChatListItem.Bubble(message, BubbleRunPosition.Alone) // placeholder
-        bubbleMessages += message
+    }
+
+    while (mi < messages.size || ci < sortedLogs.size) {
+        val message = messages.getOrNull(mi)
+        val call = sortedLogs.getOrNull(ci)
+        val takeMessage = when {
+            call == null -> true
+            message == null -> false
+            else -> message.timestamp <= call.timestamp
+        }
+        if (takeMessage && message != null) {
+            addHeaderIfNeeded(message.timestamp)
+            timeline += ChatListItem.Bubble(message, BubbleRunPosition.Alone)
+            bubbleMessages += message
+            mi++
+        } else if (call != null) {
+            addHeaderIfNeeded(call.timestamp)
+            timeline += ChatListItem.CallLog(call)
+            ci++
+        }
     }
 
     // Assign run positions to bubble messages
@@ -2561,7 +2663,7 @@ private fun buildChatItemsWithRunPositions(messages: List<ChatMessageEntity>): L
 
     // Replace placeholder positions with actual ones
     var bubbleIndex = 0
-    return basicItems.map { item ->
+    return timeline.map { item ->
         if (item is ChatListItem.Bubble) {
             val pos = positions[bubbleIndex]
             bubbleIndex++
@@ -2576,6 +2678,101 @@ private fun itemKey(item: ChatListItem): String = when (item) {
     is ChatListItem.Header -> "day-${item.key}"
     is ChatListItem.Unread -> "unread"
     is ChatListItem.Bubble -> "msg-${item.message.id}"
+    is ChatListItem.CallLog -> "call-${item.entry.id}"
+}
+
+@Composable
+private fun CallLogBubble(
+    entry: CallLogEntry,
+    onCallBack: () -> Unit
+) {
+    val outgoing = entry.outgoing
+    val dark = LocalNanuPalette.current.isDark
+    val haptic = rememberWaHaptics()
+    val bubbleBg = if (outgoing) SignalOutgoingBubble else SignalIncomingBubble
+    val titleColor = if (outgoing) SignalOutgoingText else SignalIncomingText
+    val subColor = if (outgoing) SignalOutgoingMeta else MistMuted
+    val iconTint = when {
+        entry.missed -> Coral
+        outgoing -> SignalOutgoingMeta
+        else -> MistMuted
+    }
+    val icon = when {
+        entry.video && entry.missed -> Icons.Filled.VideocamOff
+        entry.video -> Icons.Filled.Videocam
+        entry.missed -> Icons.Filled.PhoneMissed
+        else -> Icons.Filled.Call
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                start = if (outgoing) BubbleDimens.sideLane else 0.dp,
+                end = if (outgoing) 0.dp else BubbleDimens.sideLane
+            )
+    ) {
+        Row(
+            modifier = Modifier
+                .align(if (outgoing) Alignment.CenterEnd else Alignment.CenterStart)
+                .widthIn(max = BubbleDimens.maxTextWidth)
+                .clip(RoundedCornerShape(12.dp))
+                .background(bubbleBg)
+                .clickable {
+                    haptic.key()
+                    onCallBack()
+                }
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (dark) Color.White.copy(alpha = 0.08f)
+                        else Color.Black.copy(alpha = 0.06f)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f, fill = false)) {
+                Text(
+                    text = entry.title(),
+                    color = titleColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(
+                        text = entry.bubbleSubtitle(),
+                        color = subColor,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = formatClock(entry.timestamp),
+                        color = subColor,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        modifier = Modifier.align(Alignment.Bottom)
+                    )
+                }
+            }
+        }
+    }
 }
 
 /** A quoted message rendered either in a bubble or above the composer. */
@@ -2728,6 +2925,9 @@ private fun MessageBubble(
     val latestSwipeReply by rememberUpdatedState(onSwipeReply)
     var swipeOffset by remember { mutableStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
+    var ignoreSwipeDrag by remember { mutableStateOf(false) }
+    var rowWidthPx by remember { mutableStateOf(0f) }
+    val backEdgePx = with(density) { 28.dp.toPx() }
     val animatedOffset by animateFloatAsState(
         targetValue = if (dragging) swipeOffset else 0f,
         animationSpec = if (dragging) {
@@ -2743,36 +2943,54 @@ private fun MessageBubble(
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .onSizeChanged { rowWidthPx = it.width.toFloat() }
             // WhatsApp lets you drag from anywhere across the message row -
             // the bubble itself or the empty horizontal run beside it - to
-            // reply to that message.
+            // reply to that message. Gestures that begin in the system back
+            // edge zones are ignored so Android's swipe-back gesture wins
+            // instead of accidentally arming a reply.
             .pointerInput(message.id) {
                 detectHorizontalDragGestures(
-                    onDragStart = {
-                        dragging = true
+                    onDragStart = { start ->
+                        val nearLeftEdge = start.x <= backEdgePx
+                        val nearRightEdge = rowWidthPx > 0f &&
+                            start.x >= rowWidthPx - backEdgePx
+                        // Outgoing rows keep swipe-to-reply from the right
+                        // edge (the earlier full-row reply fix); incoming rows
+                        // never steal either back edge.
+                        ignoreSwipeDrag = nearLeftEdge || (!outgoing && nearRightEdge)
+                        dragging = !ignoreSwipeDrag
                         swipeOffset = 0f
                     },
                     onDragEnd = {
-                        val passed = swipeOffset >= thresholdPx
+                        if (!ignoreSwipeDrag) {
+                            val passed = swipeOffset >= thresholdPx
+                            dragging = false
+                            swipeOffset = 0f
+                            if (passed && !latestMessage.deletedForEveryone) {
+                                latestSwipeReply(latestMessage)
+                            }
+                        }
+                        ignoreSwipeDrag = false
                         dragging = false
                         swipeOffset = 0f
-                        if (passed && !latestMessage.deletedForEveryone) {
-                            latestSwipeReply(latestMessage)
-                        }
                     },
                     onDragCancel = {
+                        ignoreSwipeDrag = false
                         dragging = false
                         swipeOffset = 0f
                     },
                     onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        val next = (swipeOffset + dragAmount).coerceIn(0f, maxSwipePx)
-                        // One tick the moment the swipe becomes a reply,
-                        // exactly like WhatsApp's haptic cue.
-                        if (swipeOffset < thresholdPx && next >= thresholdPx) {
-                            waHaptics.swipeReply()
+                        if (!ignoreSwipeDrag) {
+                            change.consume()
+                            val next = (swipeOffset + dragAmount).coerceIn(0f, maxSwipePx)
+                            // One tick the moment the swipe becomes a reply,
+                            // exactly like WhatsApp's haptic cue.
+                            if (swipeOffset < thresholdPx && next >= thresholdPx) {
+                                waHaptics.swipeReply()
+                            }
+                            swipeOffset = next
                         }
-                        swipeOffset = next
                     }
                 )
             }
@@ -2844,7 +3062,9 @@ private fun MessageBubble(
                     .widthIn(max = BubbleDimens.maxTextWidth)
                     // Keep edge-gesture navigation from stealing the rightward
                     // swipe that starts on an outgoing bubble near the right edge.
-                    .systemGestureExclusion()
+                    // Incoming bubbles never opt out so back-swipes from the
+                    // left edge remain a system navigation gesture.
+                    .then(if (outgoing) Modifier.systemGestureExclusion() else Modifier)
                     .clip(shape)
                     .background(
                         when {

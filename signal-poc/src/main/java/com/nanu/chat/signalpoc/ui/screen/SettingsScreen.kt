@@ -167,6 +167,7 @@ fun SettingsScreen(
     viewModel: SettingsViewModel,
     avatars: AvatarStore,
     onOpenChats: () -> Unit,
+    onOpenCalls: () -> Unit,
     onSignedOut: () -> Unit
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -445,7 +446,13 @@ fun SettingsScreen(
         bottomBar = {
             NanuBottomBar(
                 selected = BottomTab.SETTINGS,
-                onSelect = { tab -> if (tab == BottomTab.CHATS) onOpenChats() },
+                onSelect = { tab ->
+                    when (tab) {
+                        BottomTab.CHATS -> onOpenChats()
+                        BottomTab.CALLS -> onOpenCalls()
+                        BottomTab.SETTINGS -> Unit
+                    }
+                },
                 glass = true
             )
         }

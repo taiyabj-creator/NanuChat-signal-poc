@@ -196,6 +196,22 @@ fun WhatsAppMediaViewer(
             )
             onDispose { }
         }
+        // View-once media must not be captured to screenshots or screen recordings.
+        DisposableEffect(currentViewOnce) {
+            val provider = view as? DialogWindowProvider
+                ?: view.parent as? DialogWindowProvider
+            val window = provider?.window
+            if (currentViewOnce) {
+                window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            onDispose {
+                if (currentViewOnce) {
+                    window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
