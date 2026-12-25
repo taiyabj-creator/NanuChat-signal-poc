@@ -56,16 +56,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VolumeUp
@@ -120,6 +125,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nanu.chat.signalpoc.NanuChatApp
+import com.nanu.chat.signalpoc.call.AudioOutput
 import com.nanu.chat.signalpoc.call.CallManager
 import com.nanu.chat.signalpoc.call.CallPhase
 import com.nanu.chat.signalpoc.call.CallUiState
@@ -173,6 +179,16 @@ class CallActivity : FragmentActivity() {
     ) { granted ->
         if (granted) container.callManager.acceptVideoUpgrade()
         else container.callManager.declineVideoUpgrade()
+    }
+
+    /**
+     * Android 12+ gates Bluetooth headset routing behind the runtime
+     * BLUETOOTH_CONNECT permission. A denial must never block the call itself.
+     */
+    private val bluetoothPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        container.callManager.refreshAudioRoute()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -229,6 +245,13 @@ class CallActivity : FragmentActivity() {
         }
         container.callManager.restorePendingIncomingIfNeeded()
         handleIntent(intent)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        ) {
+            runCatching {
+                bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -443,6 +466,7 @@ private fun CallScreen(
     val haptic = rememberWaHaptics()
     val context = LocalContext.current
     var showMore by remember { mutableStateOf(false) }
+    var showAudioOutputs by remember { mutableStateOf(false) }
     var localFullScreen by remember { mutableStateOf(false) }
     var videoChromeVisible by remember(s.callId) { mutableStateOf(true) }
     var selfControlsVisible by remember(s.callId) { mutableStateOf(false) }
@@ -550,7 +574,8 @@ private fun CallScreen(
             }
         }
 
-        // Single tap on the live video toggles the call chrome (menus/self-view).
+        // Single tap on the live video toggles the call chrome (menus/controls).
+        // The self-view stays on screen regardless of the chrome state.
         if (s.video && activeStyle) {
             Box(
                 modifier = Modifier
@@ -587,7 +612,6 @@ private fun CallScreen(
                         palette = palette,
                         overVideo = anyVideoLayer,
                         onMinimise = { haptic.key(); onMinimise() },
-                        onSwitchCamera = { haptic.key(); manager.switchCamera() },
                         onMessage = { haptic.key(); onMinimise() }
                     )
                 }
@@ -608,13 +632,26 @@ private fun CallScreen(
                                 }
                             }
                         }
-                        EndCallBar(
-                            overVideo = outgoingVideoVisible,
-                            palette = palette,
-                            label = "End",
-                            contentDescription = "End call",
-                            onClick = { haptic.key(); manager.hangup() }
-                        )
+                        if (s.video) {
+                            if (videoChromeVisibleNow) {
+                                OutgoingVideoControls(
+                                    state = s,
+                                    onAudio = { haptic.key(); showAudioOutputs = true },
+                                    onVideo = { haptic.key(); manager.toggleVideo() },
+                                    onMute = { haptic.key(); manager.toggleMute() },
+                                    onEnd = { haptic.key(); manager.hangup() }
+                                )
+                            }
+                            Spacer(Modifier.height(16.dp))
+                        } else {
+                            EndCallBar(
+                                overVideo = outgoingVideoVisible,
+                                palette = palette,
+                                label = "End",
+                                contentDescription = "End call",
+                                onClick = { haptic.key(); manager.hangup() }
+                            )
+                        }
                     }
 
                     CallPhase.CONNECTING, CallPhase.ACTIVE -> {
@@ -632,7 +669,7 @@ private fun CallScreen(
                             ActiveControls(
                                 state = s,
                                 palette = palette,
-                                onSpeaker = { haptic.key(); manager.toggleSpeaker() },
+                                onAudio = { haptic.key(); showAudioOutputs = true },
                                 onVideo = { haptic.key(); manager.upgradeToVideo() },
                                 onMute = { haptic.key(); manager.toggleMute() },
                                 onMore = { haptic.key(); showMore = true },
@@ -654,7 +691,7 @@ private fun CallScreen(
                             if (videoChromeVisibleNow) {
                                 VideoActiveControls(
                                     state = s,
-                                    onSpeaker = { haptic.key(); manager.toggleSpeaker() },
+                                    onAudio = { haptic.key(); showAudioOutputs = true },
                                     onVideo = { haptic.key(); manager.toggleVideo() },
                                     onMute = { haptic.key(); manager.toggleMute() },
                                     onMore = { haptic.key(); showMore = true },
@@ -669,9 +706,30 @@ private fun CallScreen(
             }
         }
 
+        // WhatsApp-style stacked circular actions on the right. Shown while
+        // calling (voice/video) and over the active video call; collapses with
+        // a background tap like the rest of the chrome.
+        if (videoChromeVisibleNow && s.phase != CallPhase.INCOMING &&
+            (s.phase == CallPhase.OUTGOING || (s.video && activeStyle))
+        ) {
+            CallSideActions(
+                state = s,
+                palette = palette,
+                overVideo = anyVideoLayer,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 74.dp, end = 12.dp),
+                onFlipCamera = { haptic.key(); manager.switchCamera() },
+                onAudio = { haptic.key(); showAudioOutputs = true },
+                onMore = { haptic.key(); showMore = true }
+            )
+        }
+
         // Draggable self-view. Single tap enlarges it briefly and reveals the
-        // flip-camera control; double-tap swaps it with the remote view.
-        if (s.video && activeStyle && videoChromeVisibleNow) {
+        // flip-camera control; double-tap swaps it with the remote view. It
+        // must stay visible even when the surrounding controls are hidden.
+        if (s.video && activeStyle) {
             val pipShape = RoundedCornerShape(14.dp)
             Box(
                 modifier = Modifier
@@ -800,6 +858,15 @@ private fun CallScreen(
                         }
                     )
                     SheetRow(
+                        icon = audioOutputIcon(s.audioRoute),
+                        label = "Audio output",
+                        tint = palette.textPrimary,
+                        onClick = {
+                            showMore = false
+                            showAudioOutputs = true
+                        }
+                    )
+                    SheetRow(
                         icon = Icons.Filled.KeyboardArrowDown,
                         label = "Minimise call",
                         tint = palette.textPrimary,
@@ -810,6 +877,20 @@ private fun CallScreen(
                     )
                 }
             }
+        }
+
+        if (showAudioOutputs) {
+            AudioOutputSheet(
+                routes = s.availableAudioRoutes,
+                current = s.audioRoute,
+                palette = palette,
+                onSelect = { route ->
+                    haptic.key()
+                    manager.setAudioRoute(route)
+                    showAudioOutputs = false
+                },
+                onDismiss = { showAudioOutputs = false }
+            )
         }
     }
 }
@@ -888,6 +969,209 @@ private fun SheetRow(
         Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
         Spacer(Modifier.width(16.dp))
         Text(label, color = tint, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+private fun audioOutputIcon(route: AudioOutput): ImageVector = when (route) {
+    AudioOutput.BLUETOOTH -> Icons.Filled.BluetoothAudio
+    AudioOutput.WIRED -> Icons.Filled.Headphones
+    AudioOutput.SPEAKER -> Icons.Filled.Speaker
+    AudioOutput.EARPIECE -> Icons.Filled.PhoneInTalk
+}
+
+private fun audioOutputLabel(route: AudioOutput): String = when (route) {
+    AudioOutput.BLUETOOTH -> "Bluetooth"
+    AudioOutput.WIRED -> "Headphones"
+    AudioOutput.SPEAKER -> "Speaker"
+    AudioOutput.EARPIECE -> "Earpiece"
+}
+
+/**
+ * WhatsApp-style stacked circular actions on the right side of the call
+ * screen during calling (and over an active video call).
+ */
+@Composable
+private fun CallSideActions(
+    state: CallUiState,
+    palette: CallPalette,
+    overVideo: Boolean,
+    modifier: Modifier = Modifier,
+    onFlipCamera: () -> Unit,
+    onAudio: () -> Unit,
+    onMore: () -> Unit
+) {
+    val activeStyle = state.phase == CallPhase.ACTIVE || state.phase == CallPhase.CONNECTING
+    val background = if (overVideo) ComposeColor(0xCC20272B) else palette.tonal
+    val tint = if (overVideo) ComposeColor.White else palette.textPrimary
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        if (state.video && state.videoEnabled && (state.phase == CallPhase.OUTGOING || activeStyle)) {
+            CircleButton(
+                icon = Icons.Filled.Cameraswitch,
+                contentDescription = if (state.frontCamera) {
+                    "Flip to the back camera"
+                } else {
+                    "Flip to the front camera"
+                },
+                size = 44.dp,
+                iconSize = 22.dp,
+                background = background,
+                tint = tint,
+                onClick = onFlipCamera
+            )
+        }
+        CircleButton(
+            icon = audioOutputIcon(state.audioRoute),
+            contentDescription = "Audio output: ${audioOutputLabel(state.audioRoute)}",
+            size = 44.dp,
+            iconSize = 22.dp,
+            background = background,
+            tint = tint,
+            onClick = onAudio
+        )
+        if (state.phase == CallPhase.OUTGOING) {
+            CircleButton(
+                icon = Icons.Filled.MoreHoriz,
+                contentDescription = "More options",
+                size = 44.dp,
+                iconSize = 22.dp,
+                background = background,
+                tint = tint,
+                onClick = onMore
+            )
+        }
+    }
+}
+
+/**
+ * WhatsApp-style audio output chooser (Speaker / Bluetooth / Wired headphone /
+ * Phone earpiece) shown from the call's audio button or More menu.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AudioOutputSheet(
+    routes: List<AudioOutput>,
+    current: AudioOutput,
+    palette: CallPalette,
+    onSelect: (AudioOutput) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val options = routes.ifEmpty { listOf(AudioOutput.SPEAKER) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = palette.sheet,
+        contentColor = palette.textPrimary,
+        dragHandle = { BottomSheetDefaults.DragHandle() }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp)
+        ) {
+            Text(
+                text = "Audio output",
+                color = palette.textPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 8.dp)
+            )
+            options.forEach { route ->
+                val selected = route == current
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(role = Role.RadioButton) { onSelect(route) }
+                        .padding(horizontal = 24.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = audioOutputIcon(route),
+                        contentDescription = null,
+                        tint = palette.textPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Spacer(Modifier.width(16.dp))
+                    Text(
+                        text = when (route) {
+                            AudioOutput.BLUETOOTH -> "Bluetooth"
+                            AudioOutput.WIRED -> "Wired headphones"
+                            AudioOutput.SPEAKER -> "Speaker"
+                            AudioOutput.EARPIECE -> "Phone earpiece"
+                        },
+                        color = palette.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = "Selected",
+                            tint = palette.green,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Bottom pill controls shown while an outgoing video call is still ringing. */
+@Composable
+private fun OutgoingVideoControls(
+    state: CallUiState,
+    onAudio: () -> Unit,
+    onVideo: () -> Unit,
+    onMute: () -> Unit,
+    onEnd: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 14.dp, end = 14.dp, bottom = 18.dp)
+            .clip(RoundedCornerShape(34.dp))
+            .background(ComposeColor(0xE612181C))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        VideoControlButton(
+            icon = audioOutputIcon(state.audioRoute),
+            contentDescription = "Audio output: ${audioOutputLabel(state.audioRoute)}",
+            selected = state.audioRoute == AudioOutput.SPEAKER,
+            background = ComposeColor(0xFF20272B),
+            tint = ComposeColor.White,
+            onClick = onAudio
+        )
+        VideoControlButton(
+            icon = if (state.videoEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
+            contentDescription = if (state.videoEnabled) "Turn off video" else "Turn on video",
+            selected = state.videoEnabled,
+            background = ComposeColor(0xFF20272B),
+            tint = ComposeColor.White,
+            onClick = onVideo
+        )
+        VideoControlButton(
+            icon = if (state.muted) Icons.Filled.MicOff else Icons.Filled.Mic,
+            contentDescription = if (state.muted) "Unmute" else "Mute",
+            selected = false,
+            background = ComposeColor(0xFF20272B),
+            tint = if (state.muted) ComposeColor(0xFFEA0038) else ComposeColor.White,
+            onClick = onMute
+        )
+        VideoControlButton(
+            icon = Icons.Filled.CallEnd,
+            contentDescription = "End call",
+            selected = false,
+            background = ComposeColor(0xFFEA0038),
+            tint = ComposeColor.White,
+            onClick = onEnd
+        )
     }
 }
 
@@ -1328,12 +1612,10 @@ private fun CallHeader(
     palette: CallPalette,
     overVideo: Boolean,
     onMinimise: () -> Unit,
-    onSwitchCamera: () -> Unit,
     onMessage: () -> Unit
 ) {
     val activeStyle = state.phase == CallPhase.ACTIVE || state.phase == CallPhase.CONNECTING
-    val showSwitchCamera = state.video && state.phase == CallPhase.OUTGOING
-    val showMessage = !showSwitchCamera && activeStyle
+    val showMessage = activeStyle
 
     val titleColor = if (overVideo) ComposeColor.White else palette.textPrimary
     val subColor = if (overVideo) ComposeColor(0xFFF7F8FA) else palette.textSecondary
@@ -1397,21 +1679,7 @@ private fun CallHeader(
         }
 
         Box(modifier = Modifier.size(52.dp), contentAlignment = Alignment.Center) {
-            if (showSwitchCamera) {
-                CircleButton(
-                    icon = Icons.Filled.Cameraswitch,
-                    contentDescription = if (state.frontCamera) {
-                        "Flip to the back camera"
-                    } else {
-                        "Flip to the front camera"
-                    },
-                    size = 52.dp,
-                    iconSize = 24.dp,
-                    background = buttonBg,
-                    tint = buttonTint,
-                    onClick = onSwitchCamera
-                )
-            } else if (showMessage) {
+            if (showMessage) {
                 CircleButton(
                     icon = Icons.Filled.Chat,
                     contentDescription = "Message",
@@ -1464,7 +1732,7 @@ private fun CallStatusText(
         return
     }
     val text = when (state.phase) {
-        CallPhase.OUTGOING -> "Calling…"
+        CallPhase.OUTGOING -> if (state.remoteRinging) "Ringing…" else "Calling…"
         CallPhase.INCOMING -> if (state.video) "Incoming video call" else "Incoming voice call"
         CallPhase.CONNECTING -> "End-to-end encrypted"
         CallPhase.ACTIVE -> {
@@ -1514,7 +1782,7 @@ private fun CallAvatar(
 private fun ActiveControls(
     state: CallUiState,
     palette: CallPalette,
-    onSpeaker: () -> Unit,
+    onAudio: () -> Unit,
     onVideo: () -> Unit,
     onMute: () -> Unit,
     onMore: () -> Unit,
@@ -1536,12 +1804,12 @@ private fun ActiveControls(
             verticalAlignment = Alignment.Top
         ) {
             ControlButton(
-                icon = Icons.Filled.VolumeUp,
-                label = "Speaker",
-                contentDescription = if (state.speakerOn) "Speaker on" else "Speaker off",
+                icon = audioOutputIcon(state.audioRoute),
+                label = audioOutputLabel(state.audioRoute),
+                contentDescription = "Audio output: ${audioOutputLabel(state.audioRoute)}",
                 palette = palette,
-                selected = state.speakerOn,
-                onClick = onSpeaker
+                selected = state.audioRoute == AudioOutput.SPEAKER,
+                onClick = onAudio
             )
             ControlButton(
                 icon = if (state.video && !state.videoEnabled) Icons.Filled.VideocamOff else Icons.Filled.Videocam,
@@ -1672,7 +1940,7 @@ private fun ControlButton(
 @Composable
 private fun VideoActiveControls(
     state: CallUiState,
-    onSpeaker: () -> Unit,
+    onAudio: () -> Unit,
     onVideo: () -> Unit,
     onMute: () -> Unit,
     onMore: () -> Unit,
@@ -1697,12 +1965,12 @@ private fun VideoActiveControls(
             onClick = onMore
         )
         VideoControlButton(
-            icon = Icons.Filled.VolumeUp,
-            contentDescription = if (state.speakerOn) "Speaker on" else "Speaker off",
-            selected = state.speakerOn,
+            icon = audioOutputIcon(state.audioRoute),
+            contentDescription = "Audio output: ${audioOutputLabel(state.audioRoute)}",
+            selected = state.audioRoute == AudioOutput.SPEAKER,
             background = ComposeColor(0xFF20272B),
             tint = ComposeColor.White,
-            onClick = onSpeaker
+            onClick = onAudio
         )
         VideoControlButton(
             icon = if (state.videoEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,

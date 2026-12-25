@@ -7,6 +7,14 @@ enum class CallPhase {
     ACTIVE
 }
 
+/** Where the call's audio should play. */
+enum class AudioOutput {
+    EARPIECE,
+    SPEAKER,
+    BLUETOOTH,
+    WIRED
+}
+
 /** Everything the call UI needs to render, emitted by [CallManager]. */
 data class CallUiState(
     val callId: String,
@@ -22,6 +30,11 @@ data class CallUiState(
     val connectedAtMs: Long? = null,
     /** The peer asked to switch this voice call to video. */
     val incomingUpgradeRequest: Boolean = false,
+    /** Peer's device has picked up the call and is ringing (caller side). */
+    val remoteRinging: Boolean = false,
+    /** Current audio output and the outputs the user can pick from. */
+    val audioRoute: AudioOutput = AudioOutput.EARPIECE,
+    val availableAudioRoutes: List<AudioOutput> = emptyList(),
     /** We asked the peer to switch and are waiting for their answer. */
     val outgoingUpgradePending: Boolean = false
 )

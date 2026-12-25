@@ -219,12 +219,36 @@ interface ChatMessageDao {
     @Query("UPDATE chat_messages SET status = 'failed' WHERE id = :rowId")
     fun markFailed(rowId: Long)
 
+    /** Returns a failed/stale outgoing row to the sending state before a retry. */
+    @Query("UPDATE chat_messages SET status = 'pending' WHERE id = :rowId AND server_id IS NULL")
+    fun markPending(rowId: Long)
+
+    /**
+     * Outgoing messages that never reached the server: failed sends plus rows
+     * left pending by a process death or interrupted upload.
+     */
+    @Query(
+        "SELECT * FROM chat_messages " +
+            "WHERE outgoing = 1 AND server_id IS NULL AND deleted_locally = 0 " +
+            "AND status IN ('failed', 'pending') " +
+            "ORDER BY timestamp ASC, id ASC LIMIT :limit"
+    )
+    fun unsentOutgoing(limit: Int): List<ChatMessageEntity>
+
     /** Fills in the attachment row once an upload completes. */
     @Query(
         "UPDATE chat_messages SET attachment_id = :attachmentId, attachment_path = :path " +
             "WHERE id = :rowId"
     )
     fun setAttachment(rowId: Long, attachmentId: Long, path: String?)
+
+    /**
+     * Forgets a server attachment id that can never be associated again
+     * (expired/rejected with ATTACHMENT_STATE_INVALID) so the retry loop stops
+     * re-posting it.
+     */
+    @Query("UPDATE chat_messages SET attachment_id = NULL WHERE id = :rowId")
+    fun clearAttachmentId(rowId: Long)
 
     /** Remembers where the decrypted copy of a received attachment lives. */
     @Query("UPDATE chat_messages SET attachment_path = :path WHERE attachment_id = :attachmentId")

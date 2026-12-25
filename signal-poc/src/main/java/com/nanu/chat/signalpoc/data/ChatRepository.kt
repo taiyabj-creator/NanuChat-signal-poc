@@ -2,6 +2,7 @@ package com.nanu.chat.signalpoc.data
 
 import android.util.Log
 import com.nanu.chat.signalpoc.AppContainer
+import com.nanu.chat.signalpoc.net.ApiException
 import com.nanu.chat.signalpoc.net.B64
 import com.nanu.chat.signalpoc.net.HistoryEnvelope
 import com.nanu.chat.signalpoc.net.OutgoingEnvelope
@@ -44,6 +45,11 @@ class ChatRepository(private val container: AppContainer) {
     private val backfillMutex = Mutex()
     private val readMutex = Mutex()
     private val readPrefsLock = Any()
+    private val retryMutex = Mutex()
+    private val inFlightSendRows = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+
+    @Volatile
+    private var retryJob: Job? = null
 
     private val api get() = container.api
     private val dao get() = container.chatDb.messageDao()
@@ -140,11 +146,14 @@ class ChatRepository(private val container: AppContainer) {
         started = true
         connectSocket()
         launchCatchUp()
+        startRetryLoop()
     }
 
     fun stop() {
         started = false
         hasConnectedOnce = false
+        retryJob?.cancel()
+        retryJob = null
         // Never leave a conversation announcing "typing" once the socket is
         // gone; the peer's indicator would otherwise resume on reconnect.
         stopAllTyping()
@@ -203,6 +212,9 @@ class ChatRepository(private val container: AppContainer) {
                 // Replay any read receipts that failed or were interrupted by
                 // process death before the fresh sync pulls status.
                 launch { retryPendingAcks() }
+                // Resend any messages that failed while the server or network
+                // was unavailable.
+                launch { retryFailedMessages() }
                 // Names, presence and session reconciliation are independent of
                 // the message fetch; run them concurrently with it.
                 launch { refreshPeers() }
@@ -676,6 +688,133 @@ class ChatRepository(private val container: AppContainer) {
     }
 
     // ---------------------------------------------------------------------
+    // Automatic resend of unsent messages
+    // ---------------------------------------------------------------------
+
+    /**
+     * Periodically drains failed/stale outgoing rows. The server deduplicates
+     * on client_message_id, so resending is safe even if an earlier request
+     * actually committed but the response was lost.
+     */
+    private fun startRetryLoop() {
+        if (retryJob?.isActive == true) return
+        retryJob = scope.launch {
+            while (true) {
+                delay(RETRY_INTERVAL_MS)
+                runCatching { retryFailedMessages() }
+                    .onFailure { Log.w(TAG, "unsent message retry loop failed", it) }
+            }
+        }
+    }
+
+    /**
+     * One retry pass. Text messages are re-encrypted and re-posted with the
+     * same client id. Attachments whose upload already completed are re-posted
+     * against the stored server attachment id.
+     */
+    suspend fun retryFailedMessages() = withContext(Dispatchers.IO) {
+        if (!container.hasSession()) return@withContext
+        retryMutex.withLock {
+            val rows = try {
+                dao.unsentOutgoing(RETRY_BATCH_LIMIT)
+            } catch (e: Exception) {
+                Log.w(TAG, "unsent message query failed", e)
+                return@withContext
+            }
+            if (rows.isEmpty()) return@withContext
+            var allSucceeded = true
+            for (row in rows) {
+                if (row.serverId != null) continue
+                if (inFlightSendRows.putIfAbsent(row.id, true) != null) continue
+                val ok = try {
+                    retryUnsentRow(row)
+                } finally {
+                    inFlightSendRows.remove(row.id)
+                }
+                if (!ok) allSucceeded = false
+            }
+            if (allSucceeded) _lastError.value = null
+        }
+    }
+
+    private suspend fun retryUnsentRow(row: ChatMessageEntity): Boolean {
+        if (row.body.isEmpty()) return false
+        if (AttachmentEnvelope.isAttachment(row.body) && row.attachmentId == null) {
+            // The upload never completed or the server id was invalidated; there
+            // is nothing to re-post, so skip the network entirely.
+            if (row.status != "failed") dao.markFailed(row.id)
+            return false
+        }
+        dao.markPending(row.id)
+        return try {
+            val (primary, envelopes) = encryptForSend(row.peerId, row.body)
+            val sent = if (AttachmentEnvelope.isAttachment(row.body)) {
+                val attachmentId = row.attachmentId
+                if (attachmentId == null) {
+                    // The upload itself never completed; there is no stored
+                    // ciphertext to re-post, so keep the row marked failed.
+                    dao.markFailed(row.id)
+                    return false
+                }
+                val meta = AttachmentEnvelope.decode(row.body)
+                val mediaKind = when {
+                    meta == null -> "document"
+                    AttachmentEnvelope.isAudio(meta) -> "voice"
+                    meta.sticker -> "sticker"
+                    meta.mime == "image/gif" -> "gif"
+                    AttachmentEnvelope.isVideo(meta) && meta.videoNote -> "video_note"
+                    AttachmentEnvelope.isVideo(meta) -> "video"
+                    AttachmentEnvelope.isDocument(meta) -> "document"
+                    else -> "photo"
+                }
+                api.sendMessage(
+                    recipientId = row.peerId,
+                    ciphertextB64 = primary,
+                    envelopes = envelopes,
+                    clientMessageId = row.clientId,
+                    replyToId = row.replyToServerId,
+                    messageType = "attachment",
+                    attachmentId = attachmentId,
+                    mediaKind = mediaKind,
+                    allowRekeyedRetry = true
+                )
+            } else {
+                api.sendMessage(
+                    recipientId = row.peerId,
+                    ciphertextB64 = primary,
+                    envelopes = envelopes,
+                    clientMessageId = row.clientId,
+                    replyToId = row.replyToServerId,
+                    messageType = "text",
+                    mediaKind = "text",
+                    allowRekeyedRetry = true
+                )
+            }
+            dao.markSent(row.id, sent.id, sent.timestamp)
+            Log.i(TAG, "resent unsent message ${row.clientId} -> ${sent.id}")
+            true
+        } catch (e: ApiException) {
+            if (e.code == "ATTACHMENT_STATE_INVALID" && AttachmentEnvelope.isAttachment(row.body)) {
+                // The server attachment expired or was already consumed; the
+                // same id can never succeed, so stop retrying it.
+                dao.clearAttachmentId(row.id)
+                dao.markFailed(row.id)
+                Log.w(TAG, "attachment for ${row.clientId} no longer valid, stopped retrying")
+                return false
+            }
+            Log.w(TAG, "retry failed for ${row.clientId}", e)
+            dao.markFailed(row.id)
+            _lastError.value = e.message ?: e.javaClass.simpleName
+            false
+        } catch (e: Exception) {
+            Log.w(TAG, "retry failed for ${row.clientId}", e)
+            dao.markFailed(row.id)
+            _lastError.value = e.message ?: e.javaClass.simpleName
+            false
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Read receipts
     // ---------------------------------------------------------------------
 
@@ -773,6 +912,7 @@ class ChatRepository(private val container: AppContainer) {
                 replyToServerId = replyToServerId
             )
         )
+        if (rowId > 0) inFlightSendRows[rowId] = true
 
         try {
             val (primary, envelopes) = encryptForSend(peerId, text)
@@ -792,6 +932,8 @@ class ChatRepository(private val container: AppContainer) {
             if (rowId > 0) dao.markFailed(rowId)
             _lastError.value = e.message ?: e.javaClass.simpleName
             Result.failure(e)
+        } finally {
+            if (rowId > 0) inFlightSendRows.remove(rowId)
         }
     }
 
@@ -847,6 +989,7 @@ class ChatRepository(private val container: AppContainer) {
                 replyToServerId = replyToServerId
             )
         )
+        if (rowId > 0) inFlightSendRows[rowId] = true
 
         try {
             val attachmentId = api.uploadAttachment(payload)
@@ -876,6 +1019,8 @@ class ChatRepository(private val container: AppContainer) {
             if (rowId > 0) dao.markFailed(rowId)
             _lastError.value = e.message ?: e.javaClass.simpleName
             Result.failure(e)
+        } finally {
+            if (rowId > 0) inFlightSendRows.remove(rowId)
         }
     }
 
@@ -931,6 +1076,7 @@ class ChatRepository(private val container: AppContainer) {
                 replyToServerId = replyToServerId
             )
         )
+        if (rowId > 0) inFlightSendRows[rowId] = true
         try {
             val attachmentId = api.uploadAttachment(payload)
             if (rowId > 0) {
@@ -955,6 +1101,8 @@ class ChatRepository(private val container: AppContainer) {
             if (rowId > 0) dao.markFailed(rowId)
             _lastError.value = e.message ?: e.javaClass.simpleName
             Result.failure(e)
+        } finally {
+            if (rowId > 0) inFlightSendRows.remove(rowId)
         }
     }
 
@@ -993,6 +1141,7 @@ class ChatRepository(private val container: AppContainer) {
                 replyToServerId = replyToServerId
             )
         )
+        if (rowId > 0) inFlightSendRows[rowId] = true
         try {
             val attachmentId = api.uploadAttachment(payload)
             if (rowId > 0) {
@@ -1017,6 +1166,8 @@ class ChatRepository(private val container: AppContainer) {
             if (rowId > 0) dao.markFailed(rowId)
             _lastError.value = e.message ?: e.javaClass.simpleName
             Result.failure(e)
+        } finally {
+            if (rowId > 0) inFlightSendRows.remove(rowId)
         }
     }
 
@@ -1124,6 +1275,7 @@ class ChatRepository(private val container: AppContainer) {
                     replyToServerId = replyToServerId
                 )
             )
+            if (rowId > 0) inFlightSendRows[rowId] = true
             val attachmentId = api.uploadAttachment(payload)
             if (rowId > 0) {
                 val path = AttachmentFiles.adopt(container.context, attachmentId, plaintext)
@@ -1151,6 +1303,7 @@ class ChatRepository(private val container: AppContainer) {
             _lastError.value = e.message ?: e.javaClass.simpleName
             Result.failure(e)
         } finally {
+            if (rowId > 0) inFlightSendRows.remove(rowId)
             payload.delete()
         }
     }
@@ -1197,6 +1350,7 @@ class ChatRepository(private val container: AppContainer) {
             )
         )
 
+        if (rowId > 0) inFlightSendRows[rowId] = true
         try {
             val attachmentId = api.uploadAttachment(payload)
             if (rowId > 0) {
@@ -1221,6 +1375,8 @@ class ChatRepository(private val container: AppContainer) {
             if (rowId > 0) dao.markFailed(rowId)
             _lastError.value = e.message ?: e.javaClass.simpleName
             Result.failure(e)
+        } finally {
+            if (rowId > 0) inFlightSendRows.remove(rowId)
         }
     }
 
@@ -1682,6 +1838,7 @@ class ChatRepository(private val container: AppContainer) {
                     // A missed message_delivered frame is recovered by the
                     // delivered_at values sync reads back.
                     retryPendingAcks()
+                    scope.launch { retryFailedMessages() }
                 }
 
                 override fun onFrame(type: String, payload: JSONObject) {
@@ -1697,7 +1854,7 @@ class ChatRepository(private val container: AppContainer) {
                         "history_request" -> scope.launch {
                             backfillHistoryForRequester(payload.optString("requester_device_id"))
                         }
-                        "call_incoming", "call_answer", "call_ice",
+                        "call_incoming", "call_ringing", "call_answer", "call_ice",
                         "call_decline", "call_busy", "call_end",
                         "call_ended", "call_unavailable",
                         "call_upgrade", "call_upgrade_answer",
@@ -2141,6 +2298,12 @@ class ChatRepository(private val container: AppContainer) {
 
         /** Must stay well under the server's 90 s stale-presence window. */
         private const val HEARTBEAT_INTERVAL_MS = 30_000L
+
+        /** How often unsent outgoing messages are retried automatically. */
+        private const val RETRY_INTERVAL_MS = 10_000L
+
+        /** Maximum unsent rows processed in one retry pass. */
+        private const val RETRY_BATCH_LIMIT = 50
 
         /**
          * How often a peer's identity is compared with the server. Cheap, but

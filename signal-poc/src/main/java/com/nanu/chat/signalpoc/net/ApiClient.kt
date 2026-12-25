@@ -457,7 +457,8 @@ class ApiClient(private val prefs: SharedPreferences) {
         messageType: String = "text",
         attachmentId: Long? = null,
         mediaKind: String? = null,
-        envelopes: List<OutgoingEnvelope> = emptyList()
+        envelopes: List<OutgoingEnvelope> = emptyList(),
+        allowRekeyedRetry: Boolean = false
     ): SentMessage {
         val body = JSONObject()
             .put("recipient_id", recipientId)
@@ -470,6 +471,7 @@ class ApiClient(private val prefs: SharedPreferences) {
         // name the medium. Content stays inside the encrypted body.
         if (mediaKind != null) body.put("media_kind", mediaKind)
         if (envelopes.isNotEmpty()) body.put("envelopes", envelopesJson(envelopes))
+        if (allowRekeyedRetry) body.put("allow_rekeyed_retry", true)
         val json = execute(post("/messages", body), authenticated = true)
             ?: throw ApiException(500, "SERVER_ERROR", "Empty send response")
         return SentMessage(json.getLong("id"), json.getLong("timestamp"))

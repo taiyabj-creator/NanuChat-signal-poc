@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
@@ -119,9 +120,14 @@ class CallManager(private val container: AppContainer) {
 
     private var ringtone: Ringtone? = null
     private var ringPlayer: MediaPlayer? = null
+    private var ringbackPlayer: MediaPlayer? = null
     private var vibrator: Vibrator? = null
     private var ringTimeoutJob: Job? = null
     private var disconnectJob: Job? = null
+
+    @Volatile
+    private var chosenAudioRoute: AudioOutput? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
 
     private var pendingOfferSdp: String? = null
     private var pendingUpgradeOfferSdp: String? = null
@@ -267,6 +273,7 @@ class CallManager(private val container: AppContainer) {
         }
         val callId = UUID.randomUUID().toString()
         val peerName = container.peerName(peerId) ?: "User $peerId"
+        chosenAudioRoute = null
         val initial = CallUiState(
             callId = callId,
             peerId = peerId,
@@ -298,7 +305,8 @@ class CallManager(private val container: AppContainer) {
             return@onMain
         }
         addLocalTracks(pc, video)
-        applyAudioRoute(video)
+        applyAudioRoute()
+        startRingback()
 
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription?) {
@@ -458,9 +466,30 @@ class CallManager(private val container: AppContainer) {
 
     fun toggleSpeaker() = onMain {
         val state = _callState.value ?: return@onMain
-        val speaker = !state.speakerOn
-        _callState.value = state.copy(speakerOn = speaker)
-        applyAudioRoute(speaker)
+        val target = if (state.audioRoute == AudioOutput.SPEAKER) {
+            listOf(
+                AudioOutput.BLUETOOTH,
+                AudioOutput.WIRED,
+                AudioOutput.EARPIECE,
+                AudioOutput.SPEAKER
+            ).firstOrNull { it in state.availableAudioRoutes } ?: AudioOutput.EARPIECE
+        } else {
+            AudioOutput.SPEAKER
+        }
+        chosenAudioRoute = target
+        applyAudioRoute()
+    }
+
+    /** Explicit audio output pick from the call's output menu. */
+    fun setAudioRoute(route: AudioOutput) = onMain {
+        if (_callState.value == null) return@onMain
+        chosenAudioRoute = route
+        applyAudioRoute()
+    }
+
+    /** Re-evaluates the audio route (for example after a Bluetooth grant). */
+    fun refreshAudioRoute() = onMain {
+        if (_callState.value != null) applyAudioRoute()
     }
 
     fun toggleVideo() = onMain {
@@ -477,8 +506,9 @@ class CallManager(private val container: AppContainer) {
                 toast("Could not start camera")
                 return@onMain
             }
-            _callState.value = state.copy(videoEnabled = true, speakerOn = true)
-            applyAudioRoute(true)
+            if (chosenAudioRoute == AudioOutput.EARPIECE) chosenAudioRoute = null
+            _callState.value = state.copy(videoEnabled = true)
+            applyAudioRoute()
             startCallService()
             renegotiateOffer(pc, state.callId)
             return@onMain
@@ -528,13 +558,13 @@ class CallManager(private val container: AppContainer) {
             return@onMain
         }
         val current = _callState.value ?: state
+        chosenAudioRoute = null
         _callState.value = current.copy(
             video = true,
             videoEnabled = true,
-            speakerOn = true,
             outgoingUpgradePending = false
         )
-        applyAudioRoute(true)
+        applyAudioRoute()
         startCallService()
         renegotiateOffer(pc, callId)
     }
@@ -574,13 +604,13 @@ class CallManager(private val container: AppContainer) {
         val state = _callState.value ?: return
         if (state.callId != callId || state.phase != CallPhase.ACTIVE || sdp.isEmpty()) return
         val pc = peerConnection ?: return
+        chosenAudioRoute = null
         _callState.value = state.copy(
             video = true,
             videoEnabled = true,
-            speakerOn = true,
             incomingUpgradeRequest = false
         )
-        applyAudioRoute(true)
+        applyAudioRoute()
         startCallService()
         startLocalVideo(pc)
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdp)
@@ -726,6 +756,7 @@ class CallManager(private val container: AppContainer) {
                 val state = _callState.value ?: return
                 if (state.callId != callId || state.phase != CallPhase.OUTGOING) return
                 val pc = peerConnection ?: return
+                stopRingback()
                 ringTimeoutJob?.cancel()
                 ringTimeoutJob = null
                 _callState.value = state.copy(phase = CallPhase.CONNECTING)
@@ -743,6 +774,14 @@ class CallManager(private val container: AppContainer) {
                         }
                     }
                 }, answer)
+            }
+
+            "call_ringing" -> {
+                val callId = payload.optString("call_id")
+                val state = _callState.value ?: return
+                if (state.callId == callId && state.phase == CallPhase.OUTGOING) {
+                    _callState.value = state.copy(remoteRinging = true)
+                }
             }
 
             "call_ice" -> {
@@ -1093,7 +1132,7 @@ class CallManager(private val container: AppContainer) {
             return
         }
         addLocalTracks(pc, video && startCamera)
-        applyAudioRoute(_callState.value?.speakerOn ?: video)
+        applyAudioRoute()
         val offer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
@@ -1213,8 +1252,9 @@ class CallManager(private val container: AppContainer) {
             connectedAtMs = System.currentTimeMillis()
         )
         stopRinging()
+        stopRingback()
         startCallService()
-        applyAudioRoute(state.speakerOn)
+        applyAudioRoute()
     }
 
     // ---------------------------------------------------------------------
@@ -1375,6 +1415,40 @@ class CallManager(private val container: AppContainer) {
         vibrator = null
     }
 
+    /**
+     * Caller-side ringback tone (res/raw/call_ringback.wav, 2 s tone + 4 s
+     * silence, looped). Plays through the active call route so it is heard in
+     * the earpiece, on speaker, or through Bluetooth/wired headphones.
+     */
+    private fun startRingback() {
+        stopRingback()
+        try {
+            val uri = Uri.parse("android.resource://${appContext.packageName}/${R.raw.call_ringback}")
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                setDataSource(appContext, uri)
+                isLooping = true
+                prepare()
+                start()
+            }
+            ringbackPlayer = player
+        } catch (t: Throwable) {
+            Log.w(TAG, "ringback failed", t)
+            stopRingback()
+        }
+    }
+
+    private fun stopRingback() {
+        runCatching { ringbackPlayer?.stop() }
+        runCatching { ringbackPlayer?.release() }
+        ringbackPlayer = null
+    }
+
     private fun postIncomingNotification() {
         val state = _callState.value ?: return
         val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -1455,35 +1529,199 @@ class CallManager(private val container: AppContainer) {
     // Audio routing
     // ---------------------------------------------------------------------
 
-    private fun applyAudioRoute(speaker: Boolean) {
+    /**
+     * Resolves the current output (Bluetooth > wired > speaker/earpiece by
+     * default, or the user's explicit pick), registers for headset hot-plug
+     * changes and applies the route to the Android audio stack.
+     */
+    private fun applyAudioRoute() {
         try {
             val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            @Suppress("DEPRECATION")
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (speaker) {
-                    am.availableCommunicationDevices
-                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                        ?.let { am.setCommunicationDevice(it) }
-                } else {
-                    am.availableCommunicationDevices
-                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
-                        ?.let { am.setCommunicationDevice(it) }
-                }
+            registerAudioDeviceCallback(am)
+            val state = _callState.value ?: return
+            val available = computeAvailableOutputs(am, state.video)
+            val requested = chosenAudioRoute
+            val effective = if (requested != null && requested in available) {
+                requested
+            } else {
+                // Auto route is recomputed on every device change so a newly
+                // connected headset wins unless the user explicitly picked an
+                // output that is still available.
+                autoPreferredOutput(available, state.video)
             }
             @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = speaker
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            routeToOutput(am, effective)
+            if (state.audioRoute != effective ||
+                state.availableAudioRoutes != available ||
+                state.speakerOn != (effective == AudioOutput.SPEAKER)
+            ) {
+                _callState.value = state.copy(
+                    audioRoute = effective,
+                    availableAudioRoutes = available,
+                    speakerOn = effective == AudioOutput.SPEAKER
+                )
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "audio route failed", t)
         }
     }
 
+    private fun hasOutputDevice(am: AudioManager, vararg types: Int): Boolean {
+        return try {
+            val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            devices.any { d -> types.any { it == d.type } }
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    private fun hasBluetoothOutput(am: AudioManager): Boolean {
+        val hasLegacy = hasOutputDevice(
+            am,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        )
+        val hasBle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            hasOutputDevice(am, AudioDeviceInfo.TYPE_BLE_HEADSET)
+        } else {
+            false
+        }
+        return hasLegacy || hasBle
+    }
+
+    private fun hasWiredOutput(am: AudioManager): Boolean = hasOutputDevice(
+        am,
+        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        AudioDeviceInfo.TYPE_USB_HEADSET
+    )
+
+    private fun computeAvailableOutputs(am: AudioManager, @Suppress("UNUSED_PARAMETER") video: Boolean): List<AudioOutput> {
+        val list = mutableListOf<AudioOutput>()
+        if (hasBluetoothOutput(am)) list += AudioOutput.BLUETOOTH
+        if (hasWiredOutput(am)) list += AudioOutput.WIRED
+        list += AudioOutput.SPEAKER
+        list += AudioOutput.EARPIECE
+        return list
+    }
+
+    private fun autoPreferredOutput(available: List<AudioOutput>, video: Boolean): AudioOutput {
+        // A connected headset always wins, even on a video call: the user
+        // explicitly connected earbuds to hear the call privately.
+        if (AudioOutput.BLUETOOTH in available) return AudioOutput.BLUETOOTH
+        if (AudioOutput.WIRED in available) return AudioOutput.WIRED
+        if (video) return AudioOutput.SPEAKER
+        if (AudioOutput.EARPIECE in available) return AudioOutput.EARPIECE
+        return AudioOutput.SPEAKER
+    }
+
+    private fun routeToOutput(am: AudioManager, output: AudioOutput) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val devices = am.availableCommunicationDevices
+            val preferredTypes = when (output) {
+                AudioOutput.BLUETOOTH -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    listOf(
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_BLE_HEADSET
+                    )
+                } else {
+                    listOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+                }
+                AudioOutput.WIRED -> listOf(
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                    AudioDeviceInfo.TYPE_USB_HEADSET
+                )
+                AudioOutput.SPEAKER -> listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+                AudioOutput.EARPIECE -> listOf(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+            }
+            val match = preferredTypes.firstNotNullOfOrNull { type ->
+                devices.firstOrNull { it.type == type }
+            }
+            if (output == AudioOutput.BLUETOOTH && match == null) {
+                // A2DP may be connected before the HAL exposes SCO/BLE as a
+                // communication device: kick the legacy SCO handshake instead
+                // of silently falling back to the loudspeaker.
+                legacyRoute(am, output)
+                return
+            }
+            val target = match
+                ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                ?: devices.firstOrNull()
+            if (target != null) {
+                val ok = am.setCommunicationDevice(target)
+                if (!ok && output == AudioOutput.BLUETOOTH) {
+                    legacyRoute(am, output)
+                }
+            } else if (output == AudioOutput.BLUETOOTH) {
+                legacyRoute(am, output)
+            }
+            return
+        }
+        legacyRoute(am, output)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun legacyRoute(am: AudioManager, output: AudioOutput) {
+        when (output) {
+            AudioOutput.BLUETOOTH -> {
+                runCatching { am.startBluetoothSco() }
+                am.isBluetoothScoOn = true
+                am.isSpeakerphoneOn = false
+            }
+            AudioOutput.WIRED -> {
+                runCatching { am.stopBluetoothSco() }
+                am.isBluetoothScoOn = false
+                am.isSpeakerphoneOn = false
+            }
+            AudioOutput.SPEAKER -> {
+                runCatching { am.stopBluetoothSco() }
+                am.isBluetoothScoOn = false
+                am.isSpeakerphoneOn = true
+            }
+            AudioOutput.EARPIECE -> {
+                runCatching { am.stopBluetoothSco() }
+                am.isBluetoothScoOn = false
+                am.isSpeakerphoneOn = false
+            }
+        }
+    }
+
+    private fun registerAudioDeviceCallback(am: AudioManager) {
+        if (audioDeviceCallback != null) return
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                onMain { if (_callState.value != null) applyAudioRoute() }
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                onMain { if (_callState.value != null) applyAudioRoute() }
+            }
+        }
+        audioDeviceCallback = callback
+        runCatching { am.registerAudioDeviceCallback(callback, mainHandler) }
+            .onFailure {
+                Log.w(TAG, "audio device callback registration failed", it)
+                audioDeviceCallback = null
+            }
+    }
+
     private fun resetAudioRoute() {
         try {
             val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioDeviceCallback?.let {
+                runCatching { am.unregisterAudioDeviceCallback(it) }
+            }
+            audioDeviceCallback = null
+            chosenAudioRoute = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 am.clearCommunicationDevice()
             }
+            @Suppress("DEPRECATION")
+            runCatching { am.stopBluetoothSco() }
+            @Suppress("DEPRECATION")
+            am.isBluetoothScoOn = false
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = false
             @Suppress("DEPRECATION")
@@ -1575,6 +1813,7 @@ class CallManager(private val container: AppContainer) {
         ringTimeoutJob?.cancel()
         ringTimeoutJob = null
         stopRinging()
+        stopRingback()
         cancelIncomingNotification()
         stopCallService()
         clearPersistedIncoming()

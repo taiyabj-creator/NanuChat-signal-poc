@@ -1,5 +1,6 @@
 package com.nanu.chat.signalpoc.net
 
+import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -22,6 +23,10 @@ class WsClient(
     private val listener: Listener,
     private val onUnauthorized: () -> Unit = {}
 ) {
+
+    private companion object {
+        const val TAG = "WsClient"
+    }
 
     interface Listener {
         fun onOpen()
@@ -108,6 +113,7 @@ class WsClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 open = false
+                Log.w(TAG, "socket failure: ${t.message} (http=${response?.code})")
                 listener.onClosed()
                 if (response?.code == 401) {
                     onUnauthorized()
@@ -117,6 +123,7 @@ class WsClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 open = false
+                Log.i(TAG, "socket closed code=$code reason=$reason")
                 listener.onClosed()
                 scheduleReconnect()
             }
