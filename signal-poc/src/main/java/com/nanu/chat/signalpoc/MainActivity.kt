@@ -3,6 +3,7 @@ package com.nanu.chat.signalpoc
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
+import android.util.Log
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -56,6 +57,41 @@ class MainActivity : FragmentActivity() {
      * onStop can never re-lock the app.
      */
     private var backgroundedAt = 0L
+
+    /**
+     * Guards the automatic biometric prompt so it fires once per foreground
+     * entry. Cancelling leaves the lock screen's Unlock button for a retry;
+     * backgrounding and reopening the app resets this in onStop so the
+     * fingerprint prompt comes first again.
+     */
+    private var autoUnlockPrompted = false
+
+    /**
+     * True while the biometric prompt or system credential activity we launched
+     * is on top of MainActivity. That external screen stops and restarts
+     * MainActivity; during that detour the stop must not count as backgrounding
+     * (which would re-lock on return with "Immediately" and would re-arm the
+     * auto prompt before the result clears the lock). Both the auto prompt and
+     * the lock screen's Unlock button go through [promptUnlock] so this guard
+     * covers both.
+     */
+    private var unlockPromptInFlight = false
+
+    /**
+     * Result of the system PIN/pattern/password screen. A correct credential
+     * returns RESULT_OK and unlocks exactly once; cancelling leaves the lock
+     * screen's Unlock button as the retry path without re-prompting in a loop.
+     */
+    private val deviceCredentialLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val container = (application as NanuChatApp).container
+        unlockPromptInFlight = false
+        Log.d("NanuLock", "device credential result=${result.resultCode}")
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            container.setAppLocked(false)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -126,15 +162,7 @@ class MainActivity : FragmentActivity() {
                     // Nothing behind the gate is composed, so the conversation
                     // list cannot be seen in the recents thumbnail.
                     AppLockScreen(
-                        onUnlock = {
-                            BiometricAuth.authenticate(
-                                this@MainActivity,
-                                "Unlock NanuChat",
-                                "Confirm it's you"
-                            ) {
-                                container.setAppLocked(false)
-                            }
-                        }
+                        onUnlock = { promptUnlock() }
                     )
                 } else {
                     NanuNavHost(
@@ -147,6 +175,78 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * Whenever the app opens while locked, land straight on the biometric
+     * prompt instead of waiting for the Unlock button. onResume runs after
+     * onCreate (cold start) and after onStart (returning from background, where
+     * the timeout may have re-locked the app), so both paths show the prompt
+     * before any content is composed.
+     */
+    override fun onResume() {
+        super.onResume()
+        val container = (application as NanuChatApp).container
+        Log.d("NanuLock", "onResume enabled=${container.appLockEnabled.value} locked=${container.appLocked.value} prompted=$autoUnlockPrompted inFlight=$unlockPromptInFlight")
+        if (container.appLockEnabled.value && container.appLocked.value &&
+            !autoUnlockPrompted && !unlockPromptInFlight
+        ) {
+            autoUnlockPrompted = true
+            promptUnlock()
+        }
+    }
+
+    /** Launches the biometric or device-credential prompt with in-flight tracking. */
+    private fun promptUnlock() {
+        if (unlockPromptInFlight) return
+        val container = (application as NanuChatApp).container
+        autoUnlockPrompted = true
+        Log.d("NanuLock", "promptUnlock start biometric=${BiometricAuth.hasBiometric(this)} secure=${BiometricAuth.isDeviceSecure(this)}")
+        if (BiometricAuth.hasBiometric(this)) {
+            unlockPromptInFlight = true
+            BiometricAuth.authenticateBiometric(
+                this,
+                "Unlock NanuChat",
+                "Confirm it's you",
+                "Use password",
+                onSuccess = {
+                    unlockPromptInFlight = false
+                    container.setAppLocked(false)
+                },
+                onNegative = {
+                    unlockPromptInFlight = false
+                    promptDeviceCredential()
+                },
+                onCancel = {
+                    unlockPromptInFlight = false
+                }
+            )
+            return
+        }
+        promptDeviceCredential()
+    }
+
+    /** Shows the system PIN/pattern/password screen and awaits its result. */
+    private fun promptDeviceCredential() {
+        val container = (application as NanuChatApp).container
+        val intent = if (BiometricAuth.isDeviceSecure(this)) {
+            BiometricAuth.deviceCredentialIntent(
+                this,
+                "Unlock NanuChat",
+                "Confirm it's you"
+            )
+        } else {
+            null
+        }
+        if (intent == null) {
+            // No credential configured at all: locking is not enforceable.
+            unlockPromptInFlight = false
+            container.setAppLocked(false)
+            return
+        }
+        unlockPromptInFlight = true
+        Log.d("NanuLock", "device credential launch")
+        deviceCredentialLauncher.launch(intent)
     }
 
     /**
@@ -167,7 +267,13 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
+        Log.d("NanuLock", "onStop inFlight=$unlockPromptInFlight prompted=$autoUnlockPrompted")
+        // The system credential activity we launched stops MainActivity too.
+        // That is not the user leaving the app: keep the auto-prompt guard and
+        // the background timestamp intact so the callback can finish unlocking.
+        if (unlockPromptInFlight) return
         backgroundedAt = SystemClock.elapsedRealtime()
+        autoUnlockPrompted = false
     }
 
     /**

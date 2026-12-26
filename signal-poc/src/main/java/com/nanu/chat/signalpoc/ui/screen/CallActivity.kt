@@ -206,6 +206,16 @@ class CallActivity : FragmentActivity() {
             }
             val videoSurface = callState?.video == true
             val lightIcons = dark || videoSurface
+            // Keep the display awake for the whole call (ringing, active voice
+            // and especially video) instead of letting the system screen
+            // timeout blank it mid-call. Clear it as soon as the call ends.
+            LaunchedEffect(callState != null) {
+                if (callState != null) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
             LaunchedEffect(dark, videoSurface) {
                 window.setBackgroundDrawable(
                     ColorDrawable(if (dark) 0xFF0B141A.toInt() else 0xFFF7F8FA.toInt())
@@ -301,8 +311,16 @@ class CallActivity : FragmentActivity() {
         }.getOrDefault(false)
     }
 
+    override fun onDestroy() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        super.onDestroy()
+    }
+
     private fun configureWindow() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        // Calls keep the screen on; the Compose effect toggles this off when
+        // the call state is cleared, and onDestroy always removes it.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

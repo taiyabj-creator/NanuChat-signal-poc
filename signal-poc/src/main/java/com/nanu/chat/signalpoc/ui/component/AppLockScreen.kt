@@ -31,9 +31,10 @@ import com.nanu.chat.signalpoc.ui.theme.MistMuted
  *
  * It replaces the whole UI rather than sitting on top of it: the conversation
  * list is never composed while locked, so nothing can leak through a peek at
- * the recents thumbnail or a screenshot. Unlocking is deliberate - the button
- * asks for the device credential instead of prompting automatically, which
- * avoids the prompt reappearing every time the activity resumes.
+ * the recents thumbnail or a screenshot. [MainActivity] prompts for the
+ * device credential automatically whenever the locked app opens; the button
+ * here is the retry path after a cancelled prompt, without making the prompt
+ * reappear on every resume.
  */
 @Composable
 fun AppLockScreen(onUnlock: () -> Unit) {

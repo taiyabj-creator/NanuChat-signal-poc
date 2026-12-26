@@ -46,11 +46,34 @@ object LinkMetadata {
         RegexOption.IGNORE_CASE
     )
 
-    /** First http(s) URL in a message body, trimmed of trailing punctuation. */
+    /** Scheme-less "www.example.com/..." links. */
+    private val WWW_REGEX = Regex(
+        """(?<![\w@.])www\.[^\s<>"'"]+""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Bare domains with a common TLD ("example.com/path"). Deliberately
+     * conservative so ordinary words ("version 3.14", "e.g.") never turn into
+     * previews, while typed or pasted links without "https://" still work.
+     */
+    private val BARE_DOMAIN_REGEX = Regex(
+        """(?<![\w@./-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|io|ai|co|in|gov|edu|app|dev|me|info|biz|xyz|tv|us|uk|de|fr|ca|au|pk|ru|jp|cn|br|es|it|nl|se|no|fi|dk|pl|tr|id|my|sg|ae|sa|za|mx|ar|cl|ch|at|be|pt|gr|cz|ro|hu|ie|nz|kr|hk|tw|th|vn|ph|bd|lk|np|ke|ng|eg|il|ir)(?:[/?#][^\s<>"'"]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** First link in a message body, trimmed of trailing punctuation. */
     fun firstUrl(text: String): String? {
-        val raw = URL_REGEX.find(text)?.value ?: return null
+        URL_REGEX.find(text)?.value?.let { return trimTrailing(it) }
+        WWW_REGEX.find(text)?.value?.let { return trimTrailing("https://$it") }
+        BARE_DOMAIN_REGEX.find(text)?.value?.let { return trimTrailing("https://$it") }
+        return null
+    }
+
+    private fun trimTrailing(raw: String): String? {
         val cleaned = raw.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'')
-        return cleaned.takeIf { it.length > "https://".length }
+        val schemeEnd = cleaned.indexOf("://")
+        return cleaned.takeIf { schemeEnd > 0 && cleaned.length > schemeEnd + 3 }
     }
 
     /** Cached metadata, fetched on first use. */

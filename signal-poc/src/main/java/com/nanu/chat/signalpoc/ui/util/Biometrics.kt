@@ -1,46 +1,66 @@
 package com.nanu.chat.signalpoc.ui.util
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.util.Log
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 
 /**
- * Thin wrapper around [BiometricPrompt] for WhatsApp's "Lock chat" gate.
+ * Thin wrapper around [BiometricPrompt] and the system keyguard for WhatsApp's
+ * "Lock chat" gate.
  *
- * Biometrics are preferred, but a device credential (PIN/pattern) is allowed
- * as a fallback so an emulator or a phone without an enrolled fingerprint can
- * still unlock - the same behaviour as WhatsApp when biometrics are missing.
+ * Enrolled biometrics use [BiometricPrompt]. When no biometric is enrolled (or
+ * the user chooses the password option), callers launch the device-credential
+ * intent from [deviceCredentialIntent] themselves and handle its activity
+ * result. Calling KeyguardManager directly avoids BiometricPrompt's
+ * device-credential fallback, whose callback can report ERROR_USER_CANCELED
+ * before the PIN screen has even been submitted on Android 10.
  */
 object BiometricAuth {
 
-    /** Authenticators accepted by both the availability check and the prompt. */
-    private const val AUTHENTICATORS =
-        BiometricManager.Authenticators.BIOMETRIC_WEAK or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-
-    /** True when fingerprint, face, or a device credential is enrolled. */
-    fun isAvailable(context: Context): Boolean =
+    /** True when fingerprint or face authentication is enrolled. */
+    fun hasBiometric(context: Context): Boolean =
         BiometricManager.from(context)
-            .canAuthenticate(AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+
+    /** True when the device has a PIN, pattern, or password configured. */
+    fun isDeviceSecure(context: Context): Boolean {
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return keyguard?.isDeviceSecure == true
+    }
+
+    /** Intent that shows the system PIN/pattern/password screen, if available. */
+    fun deviceCredentialIntent(
+        context: Context,
+        title: String,
+        subtitle: String
+    ): Intent? {
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            ?: return null
+        return keyguard.createConfirmDeviceCredentialIntent(title, subtitle)
+    }
 
     /**
-     * Shows the system prompt. [onSuccess] runs on the main thread only after a
-     * successful authentication; a cancel or failure is silent by design.
+     * Shows the biometric prompt. [onSuccess] runs on the main thread only after
+     * a successful authentication, [onNegative] when the user asks to use the
+     * device credential instead, and [onCancel] for every other dismissal
+     * (back press, lockout, terminal error).
      */
-    fun authenticate(
+    fun authenticateBiometric(
         activity: FragmentActivity,
         title: String,
         subtitle: String,
-        onSuccess: () -> Unit
+        negativeText: String,
+        onSuccess: () -> Unit,
+        onNegative: () -> Unit,
+        onCancel: () -> Unit
     ) {
-        if (!isAvailable(activity)) {
-            // No credential configured at all: locking is not enforceable.
-            onSuccess()
-            return
-        }
         val prompt = BiometricPrompt(
             activity,
             ContextCompat.getMainExecutor(activity),
@@ -48,14 +68,29 @@ object BiometricAuth {
                 override fun onAuthenticationSucceeded(
                     result: BiometricPrompt.AuthenticationResult
                 ) {
+                    Log.d("NanuLock", "auth succeeded")
                     onSuccess()
+                }
+
+                override fun onAuthenticationFailed() {
+                    Log.d("NanuLock", "auth failed (retryable)")
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    Log.d("NanuLock", "auth error code=$errorCode msg=$errString")
+                    if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON) {
+                        onNegative()
+                    } else {
+                        onCancel()
+                    }
                 }
             }
         )
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .setSubtitle(subtitle)
-            .setAllowedAuthenticators(AUTHENTICATORS)
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+            .setNegativeButtonText(negativeText)
             .setConfirmationRequired(false)
             .build()
         prompt.authenticate(info)

@@ -109,6 +109,12 @@ data class MessageDto(
     val attachmentId: Long? = null,
     /** Distinct emoji reactions returned by the server on sync. */
     val reactions: List<String> = emptyList(),
+    /** Shared pin state, synced between both participants and every linked device. */
+    val pinned: Boolean = false,
+    /** Unix seconds when the message was pinned; 0 when unpinned. */
+    val pinnedAt: Long = 0L,
+    /** Account that pinned the message; 0 when unpinned. */
+    val pinnedBy: Long = 0L,
     /** Installation that sent the returned ciphertext. */
     val senderDeviceId: String = "",
     /** libsignal device number of the sender, used for the session address. */
@@ -134,6 +140,12 @@ data class Reaction(val emoji: String, val userId: Long, val timestamp: Long)
 data class ReactionsPage(val reactions: List<Reaction>, val messageId: Long)
 
 data class ReactionResponse(val messageId: Long, val reaction: Reaction)
+
+/** Shared pin state returned by PATCH /messages/{id}/pin. */
+data class PinResponse(val messageId: Long, val pinned: Boolean, val pinnedAt: Long)
+
+/** One pinned message returned by GET /messages/pins. */
+data class PinnedMessage(val messageId: Long, val pinnedAt: Long)
 
 /** One server-side encrypted backup, as listed by GET /backup/list. */
 data class BackupInfo(
@@ -618,6 +630,9 @@ class ApiClient(private val prefs: SharedPreferences) {
                         array.optString(index).takeIf { it.isNotBlank() }
                     }
                 }.orEmpty(),
+                pinned = item.optBoolean("pinned", false),
+                pinnedAt = if (item.isNull("pinned_at")) 0L else item.optLong("pinned_at", 0L),
+                pinnedBy = if (item.isNull("pinned_by")) 0L else item.optLong("pinned_by", 0L),
                 senderDeviceId = item.optString("sender_device_id", ""),
                 senderSignalDeviceId = item.optInt("sender_signal_device_id", 1).takeIf { it > 0 } ?: 1,
                 isHistory = item.optBoolean("is_history", false)
@@ -753,6 +768,38 @@ class ApiClient(private val prefs: SharedPreferences) {
             )
         }
         return ReactionsPage(reactions, messageId)
+    }
+
+    // ---------------------------------------------------------------------
+    // Message Pins
+    // ---------------------------------------------------------------------
+
+    /**
+     * Pins or unpins a message. The server stores one shared pin state per
+     * message and fans the change out to both participants and every linked
+     * device, so any participant can toggle it from any installation.
+     */
+    fun setPinned(messageId: Long, pinned: Boolean): PinResponse {
+        val body = JSONObject().put("pinned", pinned)
+        val json = execute(patch("/messages/$messageId/pin", body), authenticated = true)
+            ?: throw ApiException(500, "SERVER_ERROR", "Empty pin response")
+        return PinResponse(
+            messageId = json.optLong("message_id", messageId),
+            pinned = json.optBoolean("pinned", pinned),
+            pinnedAt = json.optLong("pinned_at", 0L)
+        )
+    }
+
+    /** Lists every shared pin in the caller's conversations for repair on reconnect. */
+    fun listPins(): List<PinnedMessage> {
+        val json = execute(get("/messages/pins"), authenticated = true) ?: return emptyList()
+        val array = json.optJSONArray("pins") ?: return emptyList()
+        return (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val id = item.optLong("message_id", 0L)
+            if (id <= 0L) return@mapNotNull null
+            PinnedMessage(id, item.optLong("pinned_at", 0L))
+        }
     }
 
     private fun delete(path: String, body: JSONObject) =

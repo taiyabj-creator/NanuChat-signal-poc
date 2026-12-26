@@ -320,6 +320,10 @@ interface ChatMessageDao {
     )
     fun setPinned(serverId: Long, pinned: Boolean, pinnedAt: Long = 0)
 
+    /** Server IDs of locally pinned rows, for reconciling against GET /messages/pins. */
+    @Query("SELECT server_id FROM chat_messages WHERE pinned = 1 AND server_id IS NOT NULL")
+    fun pinnedServerIds(): List<Long>
+
     /** Toggle starred state of a message. */
     @Query(
         "UPDATE chat_messages SET starred = :starred " +

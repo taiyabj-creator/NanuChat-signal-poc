@@ -88,6 +88,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.MoreVert
@@ -488,7 +489,7 @@ fun ChatScreen(
     // Resolve the local copy once (outgoing messages usually already have one;
     // incoming media is fetched the same way message bubbles fetch it).
     val replyThumbPath by produceState<String?>(
-        initialValue = replyingTo?.attachmentPath,
+        initialValue = null,
         replyingTo?.id
     ) {
         val target = replyingTo
@@ -497,7 +498,10 @@ fun ChatScreen(
             return@produceState
         }
         val meta = AttachmentEnvelope.decode(target.body)
-        if (meta == null || AttachmentEnvelope.isAudio(meta)) {
+        // Audio has no thumbnail; one-time photos/videos must never show their
+        // thumbnail in the reply bar while composing - WhatsApp shows only the
+        // generic "Photo" line, so skip both the cached path and any fetch.
+        if (meta == null || AttachmentEnvelope.isAudio(meta) || meta.viewOnce) {
             value = null
             return@produceState
         }
@@ -5219,6 +5223,29 @@ private fun Composer(
     val actionColor = chatTheme.buttonColor(dark = darkPalette)
     val containerColor = MaterialTheme.colorScheme.surfaceContainer
 
+    // Live link preview while composing: as soon as the draft contains a URL
+    // (typed or pasted) fetch its OpenGraph metadata and show WhatsApp's
+    // compact preview card above the input. Dismissing hides it for that URL.
+    val linkUrl = remember(value.text) { LinkMetadata.firstUrl(value.text) }
+    var linkPreview by remember(linkUrl) { mutableStateOf<LinkMetadata.Preview?>(null) }
+    var linkPreviewLoading by remember(linkUrl) { mutableStateOf(linkUrl != null) }
+    var linkPreviewDismissed by remember(linkUrl) { mutableStateOf(false) }
+    LaunchedEffect(linkUrl) {
+        val url = linkUrl
+        if (url == null) {
+            linkPreview = null
+            linkPreviewLoading = false
+            return@LaunchedEffect
+        }
+        linkPreview = null
+        linkPreviewLoading = true
+        // Short debounce absorbs keystrokes while a URL is still being typed;
+        // a pasted link settles immediately after it.
+        delay(300)
+        linkPreview = LinkMetadata.fetch(url)
+        linkPreviewLoading = false
+    }
+
     Surface(color = WaChatBackground) {
         Column(modifier = Modifier.navigationBarsPadding()) {
             if (recordingElapsedMs != null) {
@@ -5256,6 +5283,14 @@ private fun Composer(
                                 preview = replyPreview,
                                 onCancel = onCancelReply,
                                 onClick = onReplyPreviewClick
+                            )
+                        }
+                        if (linkUrl != null && !linkPreviewDismissed) {
+                            ComposerLinkPreview(
+                                url = linkUrl,
+                                preview = linkPreview,
+                                loading = linkPreviewLoading,
+                                onDismiss = { linkPreviewDismissed = true }
                             )
                         }
                         Row(
@@ -5383,6 +5418,129 @@ private fun Composer(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * WhatsApp-style live link preview shown in the composer while a URL is typed
+ * or pasted. The domain appears immediately with a loading thumbnail; once the
+ * OpenGraph lookup finishes the title, description and image fill in. The X
+ * dismisses it for this URL only (editing the link brings it back).
+ */
+@Composable
+private fun ComposerLinkPreview(
+    url: String,
+    preview: LinkMetadata.Preview?,
+    loading: Boolean,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val dark = LocalNanuPalette.current.isDark
+    val domain = preview?.domain?.takeIf { it.isNotBlank() }
+        ?: runCatching { Uri.parse(url).host?.removePrefix("www.") }.getOrNull()
+            .orEmpty()
+            .ifBlank { url }
+    val surface = if (dark) Color(0xFF1D2429) else Color.White
+    val titleColor = MaterialTheme.colorScheme.onSurface
+    val mutedColor = if (dark) Color(0xFF8D9599) else Color(0xFF667781)
+    val accent = if (dark) Color(0xFF25D366) else Color(0xFF128C7E)
+    val open: () -> Unit = {
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+    }
+    Row(
+        modifier = Modifier
+            .padding(start = 6.dp, end = 6.dp, top = 6.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(surface)
+            .clickable(onClick = open)
+            .padding(start = 10.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = domain.uppercase(),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            val heading = preview?.title?.takeIf { it.isNotBlank() }
+                ?: preview?.siteName?.takeIf { it.isNotBlank() }
+            when {
+                heading != null -> {
+                    Spacer(Modifier.height(1.dp))
+                    Text(
+                        text = heading,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = titleColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                loading -> {
+                    Spacer(Modifier.height(1.dp))
+                    Text(
+                        text = "Loading preview\u2026",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = mutedColor,
+                        maxLines = 1
+                    )
+                }
+            }
+            preview?.description?.takeIf { it.isNotBlank() }?.let { description ->
+                Spacer(Modifier.height(1.dp))
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = mutedColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        val imageUrl = preview?.imageUrl
+        Box(
+            modifier = Modifier
+                .size(54.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (dark) Color(0xFF2A3238) else Color(0xFFF0F2F5)),
+            contentAlignment = Alignment.Center
+        ) {
+            when {
+                !imageUrl.isNullOrBlank() -> coil.compose.AsyncImage(
+                    model = imageUrl,
+                    contentDescription = "Link thumbnail",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                loading -> androidx.compose.material3.CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = accent
+                )
+                else -> Icon(
+                    imageVector = Icons.Filled.Link,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(32.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "Dismiss link preview",
+                tint = mutedColor,
+                modifier = Modifier.size(17.dp)
+            )
         }
     }
 }

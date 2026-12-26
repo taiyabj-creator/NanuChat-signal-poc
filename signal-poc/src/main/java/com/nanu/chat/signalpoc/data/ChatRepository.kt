@@ -333,7 +333,21 @@ class ChatRepository(private val container: AppContainer) {
                 // while this process was offline is stored first, then marked
                 // as a tombstone instead of reappearing as live content.
                 syncDeletionsInternal()
+                // Pins are shared state: reconcile the full set so pins made
+                // or cleared on another device while offline are applied.
+                syncPinsInternal()
             }
+        }
+    }
+
+    /**
+     * Reconciles shared pins against GET /messages/pins. Real-time pin frames
+     * are missed while offline, so this clears local pins the server no longer
+     * has and applies pins made by the peer or on another linked device.
+     */
+    suspend fun syncPins() {
+        syncMutex.withLock {
+            withContext(Dispatchers.IO) { syncPinsInternal() }
         }
     }
 
@@ -370,6 +384,9 @@ class ChatRepository(private val container: AppContainer) {
                             dto.clientMessageId, dto.timestamp, dto.deliveredAt, dto.readAt,
                             dto.replyToId, dto.deletedAt, dto.attachmentId, dto.reactions,
                             authoritativeReactions = true,
+                            pinned = dto.pinned,
+                            pinnedAt = dto.pinnedAt,
+                            authoritativePins = true,
                             senderSignalDeviceId = dto.senderSignalDeviceId,
                             isHistory = dto.isHistory
                         )
@@ -413,6 +430,9 @@ class ChatRepository(private val container: AppContainer) {
                     dto.clientMessageId, dto.timestamp, dto.deliveredAt, dto.readAt,
                     dto.replyToId, dto.deletedAt, dto.attachmentId, dto.reactions,
                     authoritativeReactions = true,
+                    pinned = dto.pinned,
+                    pinnedAt = dto.pinnedAt,
+                    authoritativePins = true,
                     senderSignalDeviceId = dto.senderSignalDeviceId,
                     isHistory = dto.isHistory
                 )
@@ -466,6 +486,28 @@ class ChatRepository(private val container: AppContainer) {
     }
 
     /**
+     * Applies the server's authoritative set of pins to local rows. Rows the
+     * server no longer lists are unpinned; server pins update matching rows
+     * (an UPDATE on a message this device has not stored yet is a no-op and
+     * will be hydrated when the message itself arrives).
+     */
+    private suspend fun syncPinsInternal() {
+        val pins = try {
+            api.listPins()
+        } catch (e: Exception) {
+            Log.w(TAG, "pin sync failed", e)
+            return
+        }
+        val serverPins = pins.associate { it.messageId to it.pinnedAt }
+        dao.pinnedServerIds().forEach { id ->
+            if (id !in serverPins) dao.setPinned(id, false, 0L)
+        }
+        serverPins.forEach { (id, pinnedAtSeconds) ->
+            dao.setPinned(id, true, pinnedAtSeconds * 1000L)
+        }
+    }
+
+    /**
      * Pulls history envelopes that another own installation backfilled for this
      * newly linked device. Only rows flagged `is_history` are stored here; live
      * messages keep flowing through the normal sync path.
@@ -504,6 +546,9 @@ class ChatRepository(private val container: AppContainer) {
                             attachmentId = dto.attachmentId,
                             reactions = dto.reactions,
                             authoritativeReactions = true,
+                            pinned = dto.pinned,
+                            pinnedAt = dto.pinnedAt,
+                            authoritativePins = true,
                             senderSignalDeviceId = dto.senderSignalDeviceId,
                             isHistory = true
                         )
@@ -1682,14 +1727,31 @@ class ChatRepository(private val container: AppContainer) {
     // Pin / Star
     // ---------------------------------------------------------------------
 
-    /** Toggles the pinned state of a message (local only; server not yet notified). */
-    fun setPinned(serverId: Long, pinned: Boolean, pinnedAt: Long = 0L) {
+    /**
+     * Toggles the shared pin state. The server owns the pin (PATCH
+     * /messages/{id}/pin) and broadcasts it to the peer and every linked
+     * device; the local row updates optimistically and is rolled back if the
+     * request fails so both participants never see divergent pins.
+     */
+    fun setPinned(serverId: Long, pinned: Boolean) {
         scope.launch {
-            try {
-                dao.setPinned(serverId, pinned, pinnedAt)
-            } catch (e: Exception) {
-                Log.w(TAG, "set pinned failed for $serverId", e)
-                _lastError.value = e.message ?: e.javaClass.simpleName
+            withContext(Dispatchers.IO) {
+                val before = dao.findByServerId(serverId)
+                try {
+                    dao.setPinned(serverId, pinned, if (pinned) System.currentTimeMillis() else 0L)
+                    val response = api.setPinned(serverId, pinned)
+                    dao.setPinned(
+                        serverId,
+                        response.pinned,
+                        if (response.pinned) response.pinnedAt * 1000L else 0L
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "set pinned failed for $serverId", e)
+                    runCatching {
+                        dao.setPinned(serverId, before?.pinned ?: false, before?.pinnedAt ?: 0L)
+                    }
+                    _lastError.value = e.message ?: e.javaClass.simpleName
+                }
             }
         }
     }
@@ -1850,6 +1912,8 @@ class ChatRepository(private val container: AppContainer) {
                         "message_edited" -> scope.launch { applyEdited(payload) }
                         "message_reaction_added" -> scope.launch { applyReactionAdded(payload) }
                         "message_reaction_removed" -> scope.launch { applyReactionRemoved(payload) }
+                        "message_pinned" -> scope.launch { applyPinChanged(payload, pinned = true) }
+                        "message_unpinned" -> scope.launch { applyPinChanged(payload, pinned = false) }
                         "history_synced" -> scope.launch { syncHistory(force = true) }
                         "history_request" -> scope.launch {
                             backfillHistoryForRequester(payload.optString("requester_device_id"))
@@ -2108,6 +2172,25 @@ class ChatRepository(private val container: AppContainer) {
     }
 
     /**
+     * Applies a message_pinned / message_unpinned frame. Pins are shared by
+     * both participants and all linked devices; a pin for a message this
+     * device has not stored yet is a no-op (the message carries its pin state
+     * when it syncs in, and syncPins reconciles pins on reconnect).
+     */
+    private suspend fun applyPinChanged(payload: JSONObject, pinned: Boolean) = withContext(Dispatchers.IO) {
+        val messageId = payload.optLong("message_id", 0L)
+        if (messageId == 0L) return@withContext
+        val nowPinned = payload.optBoolean("pinned", pinned)
+        val pinnedAtMs = if (nowPinned) {
+            payload.optLong("pinned_at", 0L).takeIf { it > 0L }?.times(1000L)
+                ?: System.currentTimeMillis()
+        } else {
+            0L
+        }
+        dao.setPinned(messageId, nowPinned, pinnedAtMs)
+    }
+
+    /**
      * Applies a message_edited frame. The new ciphertext is decrypted with the
      * Signal session before it is written back to the row.
      */
@@ -2154,6 +2237,10 @@ class ChatRepository(private val container: AppContainer) {
         attachmentId: Long? = null,
         reactions: List<String> = emptyList(),
         authoritativeReactions: Boolean = false,
+        pinned: Boolean = false,
+        /** Unix seconds when pinned, as returned by the server. */
+        pinnedAt: Long = 0L,
+        authoritativePins: Boolean = false,
         senderSignalDeviceId: Int = 1,
         isHistory: Boolean = false
     ): Boolean {
@@ -2168,6 +2255,12 @@ class ChatRepository(private val container: AppContainer) {
             }
             if (replyToId != null) {
                 dao.setReplyToIfNull(serverId, replyToId)
+            }
+            // Pins are shared, server-authoritative state: mirror the server
+            // on rows that were stored before a pin was set or cleared on the
+            // peer / another linked device.
+            if (authoritativePins) {
+                dao.setPinned(serverId, pinned, if (pinned) pinnedAt * 1000L else 0L)
             }
             // Reactions are server-authoritative: apply the full set so a
             // reaction made on the other device (or while offline) appears.
@@ -2247,7 +2340,9 @@ class ChatRepository(private val container: AppContainer) {
                 readAt = if (outgoing) readAt else if (isHistory) (readAt ?: timestamp) else null,
                 replyToServerId = replyToId,
                 attachmentId = attachmentId,
-                reactions = reactions.distinct().map { Reaction(it, 0L) }.ifEmpty { null }
+                reactions = reactions.distinct().map { Reaction(it, 0L) }.ifEmpty { null },
+                pinned = pinned,
+                pinnedAt = if (pinned) pinnedAt * 1000L else 0L
             )
         )
         return true

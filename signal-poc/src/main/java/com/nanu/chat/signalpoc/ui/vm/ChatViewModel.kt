@@ -1180,11 +1180,10 @@ class ChatViewModel(
         if (_replyingTo.value?.id == message.id) _replyingTo.value = null
     }
 
-    /** Toggles the pinned state of a message. */
+    /** Toggles the shared pinned state of a message (synced to both sides and all devices). */
     fun setPinned(message: ChatMessageEntity, pinned: Boolean) {
         if (message.serverId == null) return
-        val pinnedAt = if (pinned) System.currentTimeMillis() else 0L
-        repo.setPinned(message.serverId, pinned, pinnedAt)
+        repo.setPinned(message.serverId, pinned)
     }
 
     /** Toggles the starred state of a message. */
