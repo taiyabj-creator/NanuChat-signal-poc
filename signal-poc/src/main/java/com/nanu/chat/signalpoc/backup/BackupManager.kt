@@ -185,6 +185,13 @@ class BackupManager(
 
     fun hasCachedKey(): Boolean = prefs.contains(KEY_WRAPPED_KEY)
 
+    /** Drops the cached backup key (secondary devices never own backups). */
+    fun clearCachedKey() {
+        if (prefs.contains(KEY_WRAPPED_KEY)) {
+            prefs.edit().remove(KEY_WRAPPED_KEY).apply()
+        }
+    }
+
     /** Uploads an already-encrypted backup to the server. Best effort. */
     fun syncToServer(api: ApiClient, result: BackupResult, deviceId: String) {
         api.uploadBackup(result.file, result.backupId, deviceId, result.timestamp)

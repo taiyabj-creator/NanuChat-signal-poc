@@ -239,14 +239,14 @@ fun ChatProfileScreen(
                     ProfileGroup {
                         SwitchRow(
                             label = "Read receipts",
-                            detail = "Show blue ticks when you read a message",
+                            detail = "If turned off, neither you nor $peerName will see read receipts",
                             checked = readReceiptsEnabled,
                             onCheckedChange = { onToggleReadReceipts() }
                         )
                         ProfileDivider()
                         SwitchRow(
                             label = "Show online status",
-                            detail = "Let $peerName see when you are online",
+                            detail = "If turned off, neither you nor $peerName will see online status",
                             checked = presenceVisible,
                             onCheckedChange = { onTogglePresence() }
                         )

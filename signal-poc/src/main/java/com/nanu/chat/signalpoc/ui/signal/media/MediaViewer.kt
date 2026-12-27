@@ -196,22 +196,13 @@ fun WhatsAppMediaViewer(
             )
             onDispose { }
         }
-        // View-once media must not be captured to screenshots or screen recordings.
-        DisposableEffect(currentViewOnce) {
-            val provider = view as? DialogWindowProvider
-                ?: view.parent as? DialogWindowProvider
-            val window = provider?.window
-            if (currentViewOnce) {
-                window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-            } else {
-                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-            }
-            onDispose {
-                if (currentViewOnce) {
-                    window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-                }
-            }
+        // View-once media must not be captured to screenshots or screen
+        // recordings. Secure the whole viewer session if any paged photo is
+        // view-once, so swiping between pages never exposes a single frame.
+        val viewerHasViewOnce = remember(photos) {
+            photos.any { AttachmentEnvelope.decode(it.body)?.viewOnce == true }
         }
+        SecureWindowEffect(viewerHasViewOnce)
         Box(
             modifier = Modifier
                 .fillMaxSize()

@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nanu.chat.signalpoc.AppContainer
 import com.nanu.chat.signalpoc.net.DeviceInfo
+import com.nanu.chat.signalpoc.net.PairingCode
 import com.nanu.chat.signalpoc.ui.theme.ThemeMode
 import com.nanu.chat.signalpoc.ui.theme.WallpaperPreset
 import kotlinx.coroutines.Dispatchers
@@ -46,7 +47,16 @@ data class SettingsUiState(
     /** App lock gates the whole app behind the device biometric/credential. */
     val appLockEnabled: Boolean = false,
     /** How long the app stays open in the background before it locks again. */
-    val appLockTimeoutMs: Long = AppContainer.APP_LOCK_TIMEOUT_IMMEDIATE
+    val appLockTimeoutMs: Long = AppContainer.APP_LOCK_TIMEOUT_IMMEDIATE,
+    /** True on the first-installed device that owns backups and pairing. */
+    val isPrimaryDevice: Boolean = true
+)
+
+/** State for the primary device's QR pairing dialog. */
+data class PairingUiState(
+    val loading: Boolean = false,
+    val code: PairingCode? = null,
+    val error: String? = null
 )
 
 /**
@@ -58,8 +68,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     private val repo = container.chatRepository
 
-    private val _readReceipts = MutableStateFlow(container.readReceiptsEnabled())
-    private val _presenceVisible = MutableStateFlow(container.presenceVisible())
+    private val privacy = container.privacy
     private val _vibration = MutableStateFlow(container.vibrationEnabled())
     private val _hdPhotos = MutableStateFlow(container.hdPhotosByDefault())
     private val _lastBackupAt = MutableStateFlow(loadLastBackup())
@@ -100,18 +109,17 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     val state: StateFlow<SettingsUiState> = combine(
         repo.connected,
-        _readReceipts,
-        _presenceVisible,
+        privacy,
         miscPrefs,
         lockPrefs
-    ) { connected, receipts, presence, misc, lock ->
+    ) { connected, privacyPrefs, misc, lock ->
         SettingsUiState(
             username = container.username(),
             userId = container.userId(),
             serverUrl = container.api.baseUrl,
             connected = connected,
-            readReceipts = receipts,
-            presenceVisible = presence,
+            readReceipts = privacyPrefs.readReceipts,
+            presenceVisible = privacyPrefs.presenceVisible,
             vibration = misc.vibration,
             hdPhotos = misc.hdPhotos,
             lastBackupAt = misc.lastBackupAt,
@@ -119,7 +127,8 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             autoDownloadMobile = misc.autoMobile,
             autoDownloadRoaming = misc.autoRoaming,
             appLockEnabled = lock.enabled,
-            appLockTimeoutMs = lock.timeoutMs
+            appLockTimeoutMs = lock.timeoutMs,
+            isPrimaryDevice = privacyPrefs.isPrimary
         )
     }.stateIn(
         scope = viewModelScope,
@@ -128,8 +137,8 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             username = container.username(),
             userId = container.userId(),
             serverUrl = container.api.baseUrl,
-            readReceipts = _readReceipts.value,
-            presenceVisible = _presenceVisible.value,
+            readReceipts = privacy.value.readReceipts,
+            presenceVisible = privacy.value.presenceVisible,
             vibration = _vibration.value,
             hdPhotos = _hdPhotos.value,
             lastBackupAt = _lastBackupAt.value,
@@ -137,7 +146,8 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             autoDownloadMobile = _autoDownloadMobile.value,
             autoDownloadRoaming = _autoDownloadRoaming.value,
             appLockEnabled = container.appLockEnabled.value,
-            appLockTimeoutMs = container.appLockTimeoutMs.value
+            appLockTimeoutMs = container.appLockTimeoutMs.value,
+            isPrimaryDevice = privacy.value.isPrimary
         )
     )
 
@@ -149,6 +159,34 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     private val _devicesLoading = MutableStateFlow(false)
     val devicesLoading: StateFlow<Boolean> = _devicesLoading.asStateFlow()
+
+    private val _pairing = MutableStateFlow(PairingUiState())
+    val pairing: StateFlow<PairingUiState> = _pairing.asStateFlow()
+
+    /** Generates a new single-use QR pairing code (primary device only). */
+    fun startPairing() {
+        if (_pairing.value.loading) return
+        _pairing.value = PairingUiState(loading = true)
+        viewModelScope.launch {
+            try {
+                val code = withContext(Dispatchers.IO) { container.api.startPairing() }
+                _pairing.value = PairingUiState(code = code)
+            } catch (e: Exception) {
+                val message = when ((e as? com.nanu.chat.signalpoc.net.ApiException)?.code) {
+                    "NOT_PRIMARY_DEVICE" ->
+                        "Only the primary device can link new devices."
+                    else -> e.message ?: "Could not create a pairing code"
+                }
+                _pairing.value = PairingUiState(error = message)
+            }
+        }
+    }
+
+    fun dismissPairing() {
+        _pairing.value = PairingUiState()
+        // The other phone may have scanned the code while the dialog was open.
+        loadDevices()
+    }
 
     /** Refreshes the linked-device list from GET /devices. */
     fun loadDevices() {
@@ -222,12 +260,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setReadReceipts(enabled: Boolean) {
         container.setReadReceiptsEnabled(enabled)
-        _readReceipts.value = enabled
     }
 
     fun setPresenceVisible(enabled: Boolean) {
         container.setPresenceVisible(enabled)
-        _presenceVisible.value = enabled
     }
 
     /** Settings > Notifications > Vibration. */
@@ -296,6 +332,14 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun backupNow() {
         viewModelScope.launch {
+            if (!confirmPrimaryDevice()) {
+                _events.emit(
+                    SettingsEvent.Info(
+                        "Backups are created on your primary device. Chats on this device sync automatically."
+                    )
+                )
+                return@launch
+            }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     container.backup.createAndSync(container.api, container.deviceId())
@@ -319,12 +363,30 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     /**
+     * Re-checks the primary-device role with the server when reachable so a
+     * stale local flag can never let a linked device create/upload a backup.
+     */
+    private suspend fun confirmPrimaryDevice(): Boolean =
+        withContext(Dispatchers.IO) {
+            val me = runCatching { container.api.me() }.getOrNull()
+            if (me != null) container.applyMe(me)
+            me?.isPrimary ?: container.isPrimaryDevice()
+        }
+
+    private fun primaryOnlyMessage(): String =
+        "This is a linked device. Backups are managed by your primary device; chats sync automatically."
+
+    /**
      * Downloads the newest backup the account has on the server and writes it
      * to the dedicated `Download/NanuChat Backups` folder, replacing the local
      * copy so exactly one backup file is kept.
      */
     fun downloadServerBackupNow() {
         viewModelScope.launch {
+            if (!confirmPrimaryDevice()) {
+                _events.emit(SettingsEvent.Info(primaryOnlyMessage()))
+                return@launch
+            }
             val message = withContext(Dispatchers.IO) {
                 runCatching {
                     val backups = container.api.listBackups()
@@ -354,6 +416,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun restoreBackup(bytes: ByteArray, password: String) {
         viewModelScope.launch {
+            if (!confirmPrimaryDevice()) {
+                _events.emit(SettingsEvent.Info(primaryOnlyMessage()))
+                return@launch
+            }
             val staged = withContext(Dispatchers.IO) {
                 container.backup.stageRestore(bytes, password)
             }

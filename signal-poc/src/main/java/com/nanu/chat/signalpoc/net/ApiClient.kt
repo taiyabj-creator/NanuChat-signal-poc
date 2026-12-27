@@ -26,14 +26,28 @@ private fun JSONObject.toRequestBody(): okhttp3.RequestBody = this.toString().to
 /** API failure carrying the server's machine-readable error code. */
 class ApiException(val status: Int, val code: String, message: String) : IOException(message)
 
-data class Me(val id: Long, val username: String)
+data class Me(
+    val id: Long,
+    val username: String,
+    val presenceVisible: Boolean = true,
+    val readReceipts: Boolean = true,
+    val isPrimary: Boolean = true
+)
 
 data class Peer(
     val id: Long,
     val username: String,
     val online: Boolean = false,
     val lastSeenAt: Long? = null,
-    val presenceVisible: Boolean = true
+    val presenceVisible: Boolean = true,
+    val readReceipts: Boolean = true
+)
+
+/** Short-lived pairing code generated on the primary device. */
+data class PairingCode(
+    val token: String,
+    val payload: String,
+    val expiresAt: Long
 )
 
 data class PublicKeyDto(
@@ -74,7 +88,8 @@ data class DeviceInfo(
     val online: Boolean,
     val createdAt: Long,
     val lastLoginAt: Long?,
-    val lastSeenAt: Long?
+    val lastSeenAt: Long?,
+    val isPrimary: Boolean = false
 )
 
 /** Lightweight peer device identity used to detect reinstall per device. */
@@ -218,18 +233,60 @@ class ApiClient(private val prefs: SharedPreferences) {
             authenticated = false
         ) ?: throw ApiException(500, "SERVER_ERROR", "Empty login response")
 
+        storeLoginResponse(response)
+        return me()
+    }
+
+    /** Persists token/device fields from a login or QR pairing response. */
+    private fun storeLoginResponse(response: JSONObject) {
         val signalDeviceId = response.optInt("signal_device_id", 0)
         if (signalDeviceId > 0) {
             val previous = prefs.getInt(KEY_SIGNAL_DEVICE_ID, 0)
             prefs.edit()
                 .putInt(KEY_SIGNAL_DEVICE_ID, signalDeviceId)
                 .putBoolean(KEY_SIGNAL_DEVICE_RESET, previous != 0 && previous != signalDeviceId)
+                .putBoolean(KEY_IS_PRIMARY_DEVICE, response.optBoolean("is_primary", false))
+                .apply()
+        } else {
+            prefs.edit()
+                .putBoolean(KEY_IS_PRIMARY_DEVICE, response.optBoolean("is_primary", false))
                 .apply()
         }
         storeTokens(
             response.getString("access_token"),
             response.getString("refresh_token")
         )
+    }
+
+    /**
+     * Asks the server for a short-lived pairing code. Only the primary
+     * installation may call this; secondary devices receive 403.
+     */
+    fun startPairing(): PairingCode {
+        val json = execute(post("/auth/pairing/start", JSONObject()), authenticated = true)
+            ?: throw ApiException(500, "SERVER_ERROR", "Empty pairing response")
+        return PairingCode(
+            token = json.optString("token", ""),
+            payload = json.optString("payload", ""),
+            expiresAt = json.optLong("expires_at", 0L)
+        )
+    }
+
+    /**
+     * Links this installation as a secondary device using a code shown on the
+     * primary device. Unauthenticated: the single-use token is the credential.
+     */
+    fun claimPairing(token: String, deviceId: String, fcmToken: String = ""): Me {
+        val body = JSONObject()
+            .put("token", token.trim())
+            .put("device_id", deviceId)
+            .put("device_name", (Build.MODEL ?: "Android device").take(64))
+        if (fcmToken.isNotBlank()) body.put("fcm_token", fcmToken)
+        val response = execute(
+            Request.Builder().url(endpoint("/auth/pairing/claim")).post(body.toRequestBody()),
+            authenticated = false
+        ) ?: throw ApiException(500, "SERVER_ERROR", "Empty pairing response")
+        storeLoginResponse(response)
         return me()
     }
 
@@ -266,7 +323,13 @@ class ApiClient(private val prefs: SharedPreferences) {
     fun me(): Me {
         val json = execute(get("/users/me"), authenticated = true)
             ?: throw ApiException(500, "SERVER_ERROR", "Empty profile response")
-        return Me(json.getLong("id"), json.getString("username"))
+        return Me(
+            id = json.getLong("id"),
+            username = json.getString("username"),
+            presenceVisible = json.optBoolean("presence_visible", true),
+            readReceipts = json.optBoolean("read_receipts", true),
+            isPrimary = json.optBoolean("is_primary", false)
+        )
     }
 
     /**
@@ -290,7 +353,8 @@ class ApiClient(private val prefs: SharedPreferences) {
                 username = item.getString("username"),
                 online = item.optBoolean("online", false),
                 lastSeenAt = if (item.isNull("last_seen_at")) null else item.optLong("last_seen_at").takeIf { it > 0L },
-                presenceVisible = item.optBoolean("presence_visible", true)
+                presenceVisible = item.optBoolean("presence_visible", true),
+                readReceipts = item.optBoolean("read_receipts", true)
             )
         }
     }
@@ -298,6 +362,11 @@ class ApiClient(private val prefs: SharedPreferences) {
     fun updatePresenceVisibility(visible: Boolean) {
         val body = JSONObject().put("visible", visible)
         execute(patch("/users/me/presence-visibility", body), authenticated = true)
+    }
+
+    fun updateReadReceipts(enabled: Boolean) {
+        val body = JSONObject().put("enabled", enabled)
+        execute(patch("/users/me/read-receipts", body), authenticated = true)
     }
 
     // ---------------------------------------------------------------------
@@ -447,7 +516,8 @@ class ApiClient(private val prefs: SharedPreferences) {
                 online = item.optBoolean("online", false),
                 createdAt = item.optLong("created_at", 0L),
                 lastLoginAt = if (item.isNull("last_login_at")) null else item.optLong("last_login_at"),
-                lastSeenAt = if (item.isNull("last_seen_at")) null else item.optLong("last_seen_at")
+                lastSeenAt = if (item.isNull("last_seen_at")) null else item.optLong("last_seen_at"),
+                isPrimary = item.optBoolean("is_primary", false)
             )
         }
     }
@@ -1123,6 +1193,7 @@ class ApiClient(private val prefs: SharedPreferences) {
         const val KEY_ACCESS_TOKEN = "access_token"
         const val KEY_REFRESH_TOKEN = "refresh_token"
         private const val KEY_SIGNAL_DEVICE_ID = "signal_device_id"
+        const val KEY_IS_PRIMARY_DEVICE = "is_primary_device"
         private const val KEY_SIGNAL_DEVICE_RESET = "signal_device_reset"
 
         // Flavour-specific: the dev flavours default to the adb-reverse

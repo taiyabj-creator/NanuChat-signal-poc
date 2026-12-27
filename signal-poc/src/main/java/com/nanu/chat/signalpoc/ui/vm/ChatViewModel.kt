@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -28,7 +29,11 @@ sealed interface ChatUiState {
     data class Ready(
         val peerName: String,
         val messages: List<ChatMessageEntity>,
-        val connected: Boolean
+        val connected: Boolean,
+        /** Whether the peer shares read receipts (reciprocal visibility). */
+        val peerReadReceipts: Boolean = true,
+        /** Whether the peer shares online/last-seen state. */
+        val peerPresenceVisible: Boolean = true
     ) : ChatUiState
 }
 
@@ -208,8 +213,17 @@ class ChatViewModel(
     val state: StateFlow<ChatUiState> = combine(
         repo.messages,
         repo.peers,
-        repo.connected
-    ) { messages, peers, connected ->
+        repo.connected,
+        repo.presenceByUser,
+        container.privacy
+    ) { messages, peers, connected, presence, privacy ->
+        val peer = presence[peerId] ?: peers.firstOrNull { it.id == peerId }
+        val peerReadReceipts = peer?.readReceipts ?: true
+        val peerPresenceVisible = peer?.presenceVisible ?: true
+        // Read receipts are reciprocal: if either side turns them off, neither
+        // sees blue ticks. Strip the local read marker on outgoing rows so the
+        // bubbles fall back to delivered ticks and message info hides the time.
+        val receiptsVisible = privacy.readReceipts && peerReadReceipts
         ChatUiState.Ready(
             peerName = peers.firstOrNull { it.id == peerId }?.username
                 ?: fallbackName.ifBlank { "Conversation" },
@@ -217,8 +231,16 @@ class ChatViewModel(
                 // "Delete for me" and "Clear chat" hide the row locally; the
                 // tombstone itself stays so a later sync cannot resurrect it.
                 it.peerId == peerId && !it.deletedLocally
+            }.map { message ->
+                if (message.outgoing && !receiptsVisible && message.readAt != null) {
+                    message.copy(readAt = null)
+                } else {
+                    message
+                }
             },
-            connected = connected
+            connected = connected,
+            peerReadReceipts = peerReadReceipts,
+            peerPresenceVisible = peerPresenceVisible
         )
     }.stateIn(
         scope = viewModelScope,
@@ -251,6 +273,14 @@ class ChatViewModel(
 
     init {
         repo.start()
+        // Keep the in-chat privacy switches in step with account-wide changes
+        // made from Settings or another linked device.
+        viewModelScope.launch {
+            container.privacy.collect { prefs ->
+                _readReceiptsEnabled.value = prefs.readReceipts
+                _presenceVisible.value = prefs.presenceVisible
+            }
+        }
     }
 
     override fun onCleared() {

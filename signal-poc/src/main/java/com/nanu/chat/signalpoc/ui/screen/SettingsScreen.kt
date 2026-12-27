@@ -67,6 +67,7 @@ import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -86,6 +87,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -101,6 +103,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -120,6 +123,7 @@ import com.nanu.chat.signalpoc.ui.component.ChangePasswordDialog
 import com.nanu.chat.signalpoc.ui.component.FullScreenAvatar
 import com.nanu.chat.signalpoc.ui.component.NanuBottomBar
 import com.nanu.chat.signalpoc.ui.component.OpenBackupDocument
+import com.nanu.chat.signalpoc.ui.component.QrCodeCanvas
 import com.nanu.chat.signalpoc.ui.component.UserAvatar
 import com.nanu.chat.signalpoc.ui.component.WallpaperPickerDialog
 import com.nanu.chat.signalpoc.ui.theme.Coral
@@ -128,6 +132,7 @@ import com.nanu.chat.signalpoc.ui.theme.LocalNanuPalette
 import com.nanu.chat.signalpoc.ui.theme.Mint
 import com.nanu.chat.signalpoc.ui.theme.MintInk
 import com.nanu.chat.signalpoc.ui.theme.MistMuted
+import kotlinx.coroutines.delay
 import com.nanu.chat.signalpoc.ui.theme.ThemeMode
 import com.nanu.chat.signalpoc.ui.theme.WaAccent
 import com.nanu.chat.signalpoc.ui.util.loadAvatarBytes
@@ -195,7 +200,9 @@ fun SettingsScreen(
     BackHandler(enabled = openSection != null) { openSection = null }
     val devices by viewModel.devices.collectAsStateWithLifecycle()
     val devicesLoading by viewModel.devicesLoading.collectAsStateWithLifecycle()
+    val pairing by viewModel.pairing.collectAsStateWithLifecycle()
     var pendingRemoveDevice by remember { mutableStateOf<DeviceInfo?>(null) }
+    var showPairingDialog by remember { mutableStateOf(false) }
     LaunchedEffect(openSection) {
         if (openSection == SettingsSection.Devices) viewModel.loadDevices()
     }
@@ -545,6 +552,24 @@ fun SettingsScreen(
             }
 
             if (openSection == SettingsSection.Devices) {
+                if (state.isPrimaryDevice) {
+                    item { SettingsGroupHeader("Link a device") }
+                    item {
+                        SettingsGroup(modifier = Modifier.padding(bottom = 14.dp)) {
+                            SettingsRow(
+                                icon = Icons.Filled.Devices,
+                                iconTint = Mint,
+                                title = "Link a device",
+                                subtitle = "Show a QR code for another phone to scan and link this account",
+                                onClick = {
+                                    showPairingDialog = true
+                                    viewModel.startPairing()
+                                },
+                                trailing = { ActionLabel("Link") }
+                            )
+                        }
+                    }
+                }
                 item { SettingsGroupHeader("Linked devices") }
                 item {
                     SettingsGroup {
@@ -573,18 +598,30 @@ fun SettingsScreen(
                                     },
                                     subtitle = activeText,
                                     trailing = {
-                                        if (device.current) {
-                                            Text(
-                                                text = "Current",
-                                                color = Mint,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        } else {
-                                            TextButton(
-                                                onClick = { pendingRemoveDevice = device }
-                                            ) {
-                                                Text("Log out", color = Coral, fontSize = 13.sp)
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (device.isPrimary) {
+                                                Text(
+                                                    text = "Primary",
+                                                    color = Mint,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                if (device.current) Spacer(Modifier.width(8.dp))
+                                            }
+                                            if (device.current) {
+                                                Text(
+                                                    text = "Current",
+                                                    color = if (device.isPrimary) Mint else MistMuted,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = if (device.isPrimary) FontWeight.Medium else FontWeight.Normal
+                                                )
+                                            } else {
+                                                if (device.isPrimary) Spacer(Modifier.width(4.dp))
+                                                TextButton(
+                                                    onClick = { pendingRemoveDevice = device }
+                                                ) {
+                                                    Text("Log out", color = Coral, fontSize = 13.sp)
+                                                }
                                             }
                                         }
                                     }
@@ -595,8 +632,16 @@ fun SettingsScreen(
                 }
                 item {
                     Text(
-                        text = "You can use NanuChat on up to 3 devices. Logging out a " +
-                            "device removes the account and messages from that device.",
+                        text = if (state.isPrimaryDevice) {
+                            "You can use NanuChat on up to 3 devices. This is your primary device: " +
+                                "backups are created here and linked devices sync chats from it. " +
+                                "Logging out a device removes the account and messages from that device."
+                        } else {
+                            "You can use NanuChat on up to 3 devices. This is a linked device: " +
+                                "chats sync automatically from your primary device, and new devices " +
+                                "are linked from the primary device. Logging out removes the account " +
+                                "and messages from this device."
+                        },
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontSize = 13.sp,
                             lineHeight = 18.sp
@@ -614,7 +659,7 @@ fun SettingsScreen(
                         SettingsSwitchRow(
                             icon = Icons.Filled.Lock,
                             title = "Read receipts",
-                            subtitle = "Let your contact know when you have read their messages",
+                            subtitle = "If turned off, neither you nor your contacts will see read receipts",
                             checked = state.readReceipts,
                             onCheckedChange = viewModel::setReadReceipts
                         )
@@ -622,7 +667,7 @@ fun SettingsScreen(
                         SettingsSwitchRow(
                             icon = Icons.Filled.Visibility,
                             title = "Online status",
-                            subtitle = "Share when you are online and your last-seen time",
+                            subtitle = "If turned off, neither you nor your contacts will see online status",
                             checked = state.presenceVisible,
                             onCheckedChange = viewModel::setPresenceVisible
                         )
@@ -701,20 +746,29 @@ fun SettingsScreen(
                 item { SettingsGroupHeader("Backup") }
                 item {
                     SettingsGroup(modifier = Modifier.padding(bottom = 20.dp)) {
-                        SettingsRow(
-                            icon = Icons.Filled.CloudUpload,
-                            title = "Chat backup",
-                            subtitle = "Encrypted copy in Download/NanuChat Backups and on the server",
-                            onClick = viewModel::backupNow,
-                            trailing = { ActionLabel("Back up") }
-                        )
-                        SettingsDivider()
-                        SettingsRow(
-                            icon = Icons.Filled.Restore,
-                            title = "Restore backup",
-                            subtitle = "Restore conversation history from a .enc file",
-                            onClick = { restorePicker.launch(arrayOf("*/*")) }
-                        )
+                        if (state.isPrimaryDevice) {
+                            SettingsRow(
+                                icon = Icons.Filled.CloudUpload,
+                                title = "Chat backup",
+                                subtitle = "Encrypted copy in Download/NanuChat Backups and on the server",
+                                onClick = viewModel::backupNow,
+                                trailing = { ActionLabel("Back up") }
+                            )
+                            SettingsDivider()
+                            SettingsRow(
+                                icon = Icons.Filled.Restore,
+                                title = "Restore backup",
+                                subtitle = "Restore conversation history from a .enc file",
+                                onClick = { restorePicker.launch(arrayOf("*/*")) }
+                            )
+                        } else {
+                            SettingsRow(
+                                icon = Icons.Filled.CloudUpload,
+                                title = "Chat backup",
+                                subtitle = "Backups are created on your primary device; chats on this device sync automatically",
+                                trailing = {}
+                            )
+                        }
                     }
                 }
             }
@@ -780,27 +834,36 @@ fun SettingsScreen(
                 item { SettingsGroupHeader("Backup") }
                 item {
                     SettingsGroup(modifier = Modifier.padding(bottom = 20.dp)) {
-                        SettingsRow(
-                            icon = Icons.Filled.CloudDownload,
-                            title = "Download from server",
-                            subtitle = "Save the newest server backup to Download/NanuChat Backups",
-                            onClick = viewModel::downloadServerBackupNow,
-                            trailing = { ActionLabel("Download") }
-                        )
-                        SettingsDivider()
-                        SettingsRow(
-                            icon = Icons.Filled.Storage,
-                            title = "Daily backup",
-                            subtitle = "Every day around 03:30",
-                            trailing = {}
-                        )
-                        SettingsDivider()
-                        SettingsRow(
-                            icon = Icons.Filled.Storage,
-                            title = "Last backup",
-                            subtitle = state.lastBackupAt?.let { formatBackupTime(it) } ?: "Never",
-                            trailing = {}
-                        )
+                        if (state.isPrimaryDevice) {
+                            SettingsRow(
+                                icon = Icons.Filled.CloudDownload,
+                                title = "Download from server",
+                                subtitle = "Save the newest server backup to Download/NanuChat Backups",
+                                onClick = viewModel::downloadServerBackupNow,
+                                trailing = { ActionLabel("Download") }
+                            )
+                            SettingsDivider()
+                            SettingsRow(
+                                icon = Icons.Filled.Storage,
+                                title = "Daily backup",
+                                subtitle = "Every day around 03:30",
+                                trailing = {}
+                            )
+                            SettingsDivider()
+                            SettingsRow(
+                                icon = Icons.Filled.Storage,
+                                title = "Last backup",
+                                subtitle = state.lastBackupAt?.let { formatBackupTime(it) } ?: "Never",
+                                trailing = {}
+                            )
+                        } else {
+                            SettingsRow(
+                                icon = Icons.Filled.Storage,
+                                title = "Device backup",
+                                subtitle = "This linked device syncs chats automatically from your primary device",
+                                trailing = {}
+                            )
+                        }
                     }
                 }
             }
@@ -998,6 +1061,93 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingRemoveDevice = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showPairingDialog) {
+        val code = pairing.code
+        var nowSec by remember { mutableLongStateOf(System.currentTimeMillis() / 1000) }
+        LaunchedEffect(code?.token) {
+            while (true) {
+                nowSec = System.currentTimeMillis() / 1000
+                delay(1000)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = {
+                if (!pairing.loading) {
+                    viewModel.dismissPairing()
+                    showPairingDialog = false
+                }
+            },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text("Link a device") },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = pairing.error ?: "On the other phone open NanuChat and tap \"Scan QR code to link\", then point its camera at this QR code. The code works once and expires in a few minutes.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (pairing.error != null) Coral else MistMuted
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    when {
+                        pairing.loading && code == null -> {
+                            CircularProgressIndicator(color = Mint)
+                        }
+                        code != null -> {
+                            val remaining = (code.expiresAt - nowSec).coerceAtLeast(0L)
+                            if (remaining <= 0L) {
+                                Text(
+                                    text = "QR code expired. Tap New code to generate another.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Coral
+                                )
+                            } else {
+                                QrCodeCanvas(
+                                    payload = code.payload,
+                                    modifier = Modifier.size(230.dp)
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    text = "Valid for %d:%02d".format(remaining / 60, remaining % 60),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MistMuted
+                                )
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "Or enter this code on the other device:",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MistMuted
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = code.token,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 16.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { viewModel.startPairing() },
+                    enabled = !pairing.loading
+                ) { Text("New code", color = Mint) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.dismissPairing()
+                        showPairingDialog = false
+                    },
+                    enabled = !pairing.loading
+                ) { Text("Done", color = MistMuted) }
             }
         )
     }

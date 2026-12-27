@@ -1674,8 +1674,12 @@ fun ChatScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         // Show typing indicator below name, smaller like WhatsApp/Telegram
+                                        // Presence is reciprocal: when either side hides online
+                                        // status, the header falls back to the encryption label.
+                                        val presenceShared = presenceVisible && ready?.peerPresenceVisible != false
                                         val statusText = when {
                                             peerTyping -> "typing…"
+                                            !presenceShared -> if (ready?.connected == true) "End-to-end encrypted" else "Reconnecting…"
                                             peerPresence?.online == true -> "online"
                                             peerPresence?.presenceVisible == true -> peerPresence?.lastSeenAt?.let { formatLastSeen(it) }
                                             else -> if (ready?.connected == true) "End-to-end encrypted" else "Reconnecting…"
@@ -1685,7 +1689,7 @@ fun ChatScreen(
                                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
                                             color = when {
                                                 peerTyping -> Mint
-                                                peerPresence?.online == true -> Mint
+                                                presenceShared && peerPresence?.online == true -> Mint
                                                 else -> MistMuted
                                             }
                                         )
@@ -2388,6 +2392,7 @@ fun ChatScreen(
             avatars = viewModel.avatars,
             status = when {
                 peerTyping -> "typing…"
+                !(presenceVisible && ready?.peerPresenceVisible != false) -> "End-to-end encrypted"
                 peerPresence?.online == true -> "online"
                 peerPresence?.presenceVisible == true ->
                     peerPresence?.lastSeenAt?.let { formatLastSeen(it) } ?: "End-to-end encrypted"

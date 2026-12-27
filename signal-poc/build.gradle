@@ -16,8 +16,8 @@ android {
         targetSdk 34
         // Version policy: every feature or bug fix must bump versionCode and
         // versionName (minor for features, patch for fixes). See AGENTS.md.
-        versionCode 67
-        versionName "1.31.0"
+        versionCode 68
+        versionName "1.32.0"
 
         // Only the arm64-v8a native libraries are needed for the target device;
         // this keeps the debug APK small enough to install quickly.
@@ -193,6 +193,9 @@ dependencies {
     // Coil: async image loading with animated GIF / animated WebP (stickers)
     implementation 'io.coil-kt:coil-compose:2.7.0'
     implementation 'io.coil-kt:coil-gif:2.7.0'
+
+    // ZXing QR encoding/decoding for primary-device pairing.
+    implementation 'com.google.zxing:core:3.5.3'
 
     // CameraX powers the WhatsApp-style in-app camera (preview, capture, flip).
     implementation 'androidx.camera:camera-core:1.3.4'

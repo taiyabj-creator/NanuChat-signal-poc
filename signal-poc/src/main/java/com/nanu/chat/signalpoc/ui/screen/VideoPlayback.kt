@@ -51,6 +51,7 @@ import androidx.compose.ui.window.DialogWindowProvider
 import com.nanu.chat.signalpoc.data.AttachmentEnvelope
 import com.nanu.chat.signalpoc.data.AttachmentFiles
 import com.nanu.chat.signalpoc.data.ChatMessageEntity
+import com.nanu.chat.signalpoc.ui.signal.media.SecureWindowEffect
 import com.nanu.chat.signalpoc.ui.theme.WaBrandGreen
 
 /**
@@ -97,23 +98,9 @@ fun VideoPlaybackDialog(
         DisposableEffect(Unit) {
             onDispose { runCatching { player?.stopPlayback() } }
         }
-        // View-once videos are protected from screenshots/screen capture too.
-        val dialogView = LocalView.current
-        DisposableEffect(meta?.viewOnce) {
-            val provider = dialogView as? DialogWindowProvider
-                ?: dialogView.parent as? DialogWindowProvider
-            val window = provider?.window
-            if (meta?.viewOnce == true) {
-                window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-            } else {
-                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-            }
-            onDispose {
-                if (meta?.viewOnce == true) {
-                    window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-                }
-            }
-        }
+        // View-once videos are protected from screenshots/screen capture too:
+        // secure both the playback dialog and the host activity window.
+        SecureWindowEffect(meta?.viewOnce == true)
         Box(
             modifier = Modifier
                 .fillMaxSize()

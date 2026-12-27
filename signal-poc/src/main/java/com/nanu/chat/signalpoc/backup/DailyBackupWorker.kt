@@ -37,6 +37,27 @@ class DailyBackupWorker(
                 .getSharedPreferences("nanuchat_session", Context.MODE_PRIVATE)
             val api = ApiClient(sessionPrefs)
 
+            // Only the first-installed (primary) device owns backups; linked
+            // devices receive chat history through Signal multi-device sync.
+            // Refresh the role when reachable so a promoted/demoted device is
+            // handled without waiting for the app to be opened.
+            val remoteMe = runCatching { api.me() }.getOrNull()
+            if (remoteMe != null) {
+                sessionPrefs.edit()
+                    .putBoolean(ApiClient.KEY_IS_PRIMARY_DEVICE, remoteMe.isPrimary)
+                    .putBoolean("presence_visible", remoteMe.presenceVisible)
+                    .putBoolean("read_receipts_enabled", remoteMe.readReceipts)
+                    .apply()
+            }
+            val isPrimary = remoteMe?.isPrimary
+                ?: sessionPrefs.getBoolean(ApiClient.KEY_IS_PRIMARY_DEVICE, true)
+            if (!isPrimary) {
+                // Secondary devices must not retain a cached backup key.
+                manager.clearCachedKey()
+                Log.d(TAG, "Skipping daily backup: this is a linked (secondary) device")
+                return@withContext Result.success()
+            }
+
             val result = manager.createAndSync(api, DeviceIdentity.of(applicationContext))
             if (result == null) {
                 Log.w(TAG, "Daily backup produced no file")

@@ -13,6 +13,8 @@ data class ConversationUi(
     val status: String,
     /** When the peer read the last outgoing message; drives the blue ticks. */
     val readAt: Long? = null,
+    /** Peer's account-wide read-receipt preference (reciprocal visibility). */
+    val peerReadReceipts: Boolean = true,
     /** Peer confirmed receipt of the last outgoing message. */
     val deliveredAt: Long? = null,
     val messageCount: Int,

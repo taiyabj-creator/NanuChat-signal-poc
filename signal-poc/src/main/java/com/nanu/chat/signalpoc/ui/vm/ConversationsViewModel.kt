@@ -85,6 +85,7 @@ class ConversationsViewModel(private val container: AppContainer) : ViewModel() 
                         outgoing = last?.outgoing ?: false,
                         status = last?.status.orEmpty(),
                         readAt = last?.readAt,
+                        peerReadReceipts = peer.readReceipts,
                         deliveredAt = last?.deliveredAt,
                         messageCount = thread.size,
                         unreadCount = unread
@@ -106,14 +107,19 @@ class ConversationsViewModel(private val container: AppContainer) : ViewModel() 
     val state: StateFlow<ConversationsUiState> = combine(
         baseState,
         container.pinnedChats,
-        container.mutedChats
-    ) { current, pinned, muted ->
+        container.mutedChats,
+        container.privacy
+    ) { current, pinned, muted, privacy ->
         if (current !is ConversationsUiState.Ready) return@combine current
         val decorated = current.conversations.map { conversation ->
+            // Blue ticks are reciprocal: hidden when either side disabled
+            // read receipts.
+            val receiptsVisible = privacy.readReceipts && conversation.peerReadReceipts
             conversation.copy(
                 pinned = conversation.peerId in pinned,
                 pinnedAt = pinned[conversation.peerId] ?: 0L,
-                muted = conversation.peerId in muted
+                muted = conversation.peerId in muted,
+                readAt = if (receiptsVisible) conversation.readAt else null
             )
         }
         val ordered = decorated.sortedWith(
@@ -154,9 +160,15 @@ class ConversationsViewModel(private val container: AppContainer) : ViewModel() 
         repo.refresh()
     }
 
-    /** Creates an encrypted backup now and uploads it when signed in. */
+    /** Creates an encrypted backup now (primary device only). */
     fun backupNow() {
         viewModelScope.launch {
+            if (!container.isPrimaryDevice()) {
+                _backupEvents.emit(
+                    BackupEvent.Info("Backups are created on your primary device")
+                )
+                return@launch
+            }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     container.backup.createAndSync(container.api, container.deviceId())
@@ -183,6 +195,12 @@ class ConversationsViewModel(private val container: AppContainer) : ViewModel() 
     /** Decrypts a picked backup and stages it for the next app start. */
     fun restoreBackup(bytes: ByteArray, password: String) {
         viewModelScope.launch {
+            if (!container.isPrimaryDevice()) {
+                _backupEvents.emit(
+                    BackupEvent.Info("Restore backup is only available on your primary device")
+                )
+                return@launch
+            }
             val staged = withContext(Dispatchers.IO) {
                 container.backup.stageRestore(bytes, password)
             }

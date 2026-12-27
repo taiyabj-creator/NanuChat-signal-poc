@@ -1914,6 +1914,7 @@ class ChatRepository(private val container: AppContainer) {
                         "message_reaction_removed" -> scope.launch { applyReactionRemoved(payload) }
                         "message_pinned" -> scope.launch { applyPinChanged(payload, pinned = true) }
                         "message_unpinned" -> scope.launch { applyPinChanged(payload, pinned = false) }
+                        "privacy_updated" -> scope.launch { applyPrivacyUpdated(payload) }
                         "history_synced" -> scope.launch { syncHistory(force = true) }
                         "history_request" -> scope.launch {
                             backfillHistoryForRequester(payload.optString("requester_device_id"))
@@ -1949,7 +1950,8 @@ class ChatRepository(private val container: AppContainer) {
                                 username = known?.username.orEmpty(),
                                 online = online,
                                 lastSeenAt = lastSeenAt,
-                                presenceVisible = presenceVisible
+                                presenceVisible = presenceVisible,
+                                readReceipts = known?.readReceipts ?: true
                             )
                             presenceFrameAt[userId] = System.currentTimeMillis() / 1000
                             _presenceByUser.update { it + (userId to peer) }
@@ -2116,8 +2118,65 @@ class ChatRepository(private val container: AppContainer) {
         dao.markDeliveredByServerIds(ids, payload.optLong("delivered_at", System.currentTimeMillis() / 1000))
     }
 
+    /**
+     * Applies an account-wide privacy change pushed to conversation partners
+     * and linked devices. Own changes update the local flags; peers' changes
+     * immediately hide/show presence and read state reciprocally.
+     */
+    private suspend fun applyPrivacyUpdated(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val userId = payload.optLong("user_id", 0L)
+        if (userId <= 0L) return@withContext
+        val presence = payload.optBoolean("presence_visible", true)
+        val readReceipts = payload.optBoolean("read_receipts", true)
+        if (userId == container.userId()) {
+            container.applyPrivacyFromServer(presence, readReceipts)
+        } else {
+            val known = _presenceByUser.value[userId]
+            val listed = _peers.value.firstOrNull { it.id == userId }
+            val peer = Peer(
+                id = userId,
+                username = known?.username?.ifBlank { listed?.username.orEmpty() }
+                    ?: listed?.username.orEmpty(),
+                online = if (presence) (known?.online ?: listed?.online ?: false) else false,
+                lastSeenAt = if (presence) (known?.lastSeenAt ?: listed?.lastSeenAt) else null,
+                presenceVisible = presence,
+                readReceipts = readReceipts
+            )
+            if (!presence) {
+                presenceFrameAt[userId] = System.currentTimeMillis() / 1000
+            }
+            _presenceByUser.update { it + (userId to peer) }
+            _peers.update { list ->
+                list.map {
+                    if (it.id == userId) {
+                        it.copy(
+                            online = peer.online,
+                            lastSeenAt = peer.lastSeenAt,
+                            presenceVisible = presence,
+                            readReceipts = readReceipts
+                        )
+                    } else {
+                        it
+                    }
+                }.also { container.cachePeers(it) }
+            }
+            // If presence became visible again, refresh the authoritative
+            // online/last-seen snapshot from REST.
+            if (presence) {
+                // Reuse the peer refresh path without emitting a typing state.
+                runCatching { refreshPeers() }
+            }
+        }
+        if (userId == container.userId()) {
+            runCatching { refreshPeers() }
+        }
+    }
+
     /** Applies a message_read frame to the sender's own stored rows. */
     private suspend fun applyRead(payload: JSONObject) = withContext(Dispatchers.IO) {
+        // Read receipts are reciprocal; ignore a stray frame while disabled
+        // locally so stored rows never show blue ticks against the user's will.
+        if (!container.privacy.value.readReceipts) return@withContext
         val array = payload.optJSONArray("message_ids") ?: return@withContext
         val ids = (0 until array.length()).mapNotNull { index ->
             array.optLong(index, 0L).takeIf { it > 0L }

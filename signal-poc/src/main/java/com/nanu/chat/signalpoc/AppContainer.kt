@@ -17,6 +17,7 @@ import com.nanu.chat.signalpoc.data.MediaAutoDownload
 import com.nanu.chat.signalpoc.data.ReceivedMedia
 import com.nanu.chat.signalpoc.data.StickerStore
 import com.nanu.chat.signalpoc.net.ApiClient
+import com.nanu.chat.signalpoc.net.Me
 import com.nanu.chat.signalpoc.net.Peer
 import com.nanu.chat.signalpoc.ui.theme.ThemeMode
 import com.nanu.chat.signalpoc.ui.theme.WallpaperPreset
@@ -31,6 +32,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
+
+/** Account-wide privacy flags mirrored from the server plus this device role. */
+data class PrivacySettings(
+    val presenceVisible: Boolean,
+    val readReceipts: Boolean,
+    val isPrimary: Boolean
+)
 
 /**
  * Minimal dependency container. Everything expensive (SQLCipher, libsignal,
@@ -314,6 +322,7 @@ class AppContainer(context: Context) {
                     Log.w(TAG, "reconnect on foreground failed", e)
                 }
             }
+            refreshProfile()
         }
     }
 
@@ -423,6 +432,7 @@ class AppContainer(context: Context) {
                         put("online", peer.online)
                         peer.lastSeenAt?.let { put("last_seen_at", it) }
                         put("presence_visible", peer.presenceVisible)
+                        put("read_receipts", peer.readReceipts)
                     }
                 )
             }
@@ -447,7 +457,8 @@ class AppContainer(context: Context) {
                 username = entry.optString("username").ifBlank { "User $id" },
                 online = false,
                 lastSeenAt = entry.optLong("last_seen_at", 0L).takeIf { it > 0L },
-                presenceVisible = entry.optBoolean("presence_visible", true)
+                presenceVisible = entry.optBoolean("presence_visible", true),
+                readReceipts = entry.optBoolean("read_receipts", true)
             )
         }
     }.getOrDefault(emptyList())
@@ -463,11 +474,67 @@ class AppContainer(context: Context) {
         prefs.edit().putBoolean(KEY_VIBRATION, enabled).apply()
     }
 
+    private val _privacy = MutableStateFlow(
+        PrivacySettings(
+            presenceVisible = prefs.getBoolean(KEY_PRESENCE_VISIBLE, true),
+            readReceipts = prefs.getBoolean(KEY_READ_RECEIPTS, true),
+            isPrimary = prefs.getBoolean(ApiClient.KEY_IS_PRIMARY_DEVICE, true)
+        )
+    )
+
+    /** Account-wide privacy flags and primary-device role, observed by VMs. */
+    val privacy: StateFlow<PrivacySettings> = _privacy.asStateFlow()
+
+    private fun refreshPrivacyFlow() {
+        _privacy.value = PrivacySettings(
+            presenceVisible = prefs.getBoolean(KEY_PRESENCE_VISIBLE, true),
+            readReceipts = prefs.getBoolean(KEY_READ_RECEIPTS, true),
+            isPrimary = prefs.getBoolean(ApiClient.KEY_IS_PRIMARY_DEVICE, true)
+        )
+    }
+
+    /** Whether this is the first-installed (primary) device for the account. */
+    fun isPrimaryDevice(): Boolean = prefs.getBoolean(ApiClient.KEY_IS_PRIMARY_DEVICE, true)
+
+    /** Applies the profile payload returned by login / pairing / GET users/me. */
+    fun applyMe(me: Me) {
+        prefs.edit()
+            .putBoolean(KEY_PRESENCE_VISIBLE, me.presenceVisible)
+            .putBoolean(KEY_READ_RECEIPTS, me.readReceipts)
+            .putBoolean(ApiClient.KEY_IS_PRIMARY_DEVICE, me.isPrimary)
+            .apply()
+        refreshPrivacyFlow()
+    }
+
+    /** Applies an account-wide privacy change pushed from the server. */
+    fun applyPrivacyFromServer(presenceVisible: Boolean, readReceipts: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_PRESENCE_VISIBLE, presenceVisible)
+            .putBoolean(KEY_READ_RECEIPTS, readReceipts)
+            .apply()
+        refreshPrivacyFlow()
+    }
+
+    /** Refreshes privacy flags and the primary-device role from the server. */
+    fun refreshProfile() {
+        if (!hasSession()) return
+        scope.launch {
+            runCatching { api.me() }
+                .onSuccess { applyMe(it) }
+                .onFailure { Log.w(TAG, "profile refresh failed", it) }
+        }
+    }
+
     /** Whether this device tells the peer that messages were read. Default: on. */
     fun readReceiptsEnabled(): Boolean = prefs.getBoolean(KEY_READ_RECEIPTS, true)
 
     fun setReadReceiptsEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_READ_RECEIPTS, enabled).apply()
+        refreshPrivacyFlow()
+        scope.launch {
+            runCatching { api.updateReadReceipts(enabled) }
+                .onFailure { Log.w(TAG, "read receipt preference sync failed", it) }
+        }
     }
 
     /**
@@ -492,8 +559,12 @@ class AppContainer(context: Context) {
 
     fun setPresenceVisible(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_PRESENCE_VISIBLE, enabled).apply()
-        // Sync with server
-        scope.launch { api.updatePresenceVisibility(enabled) }
+        refreshPrivacyFlow()
+        // Sync with server; the server broadcasts privacy_updated to both sides.
+        scope.launch {
+            runCatching { api.updatePresenceVisibility(enabled) }
+                .onFailure { Log.w(TAG, "presence preference sync failed", it) }
+        }
     }
 
     /**
@@ -662,7 +733,13 @@ class AppContainer(context: Context) {
             .remove(KEY_SYNC_CURSOR)
             .remove(KEY_DELETIONS_SYNCED_AT)
             .remove(KEY_HISTORY_SWEPT_AT)
+            .remove(ApiClient.KEY_IS_PRIMARY_DEVICE)
+            .remove(KEY_PRESENCE_VISIBLE)
+            .remove(KEY_READ_RECEIPTS)
             .apply()
+        refreshPrivacyFlow()
+        // A signed-out installation must not keep the account's backup key.
+        runCatching { backup.clearCachedKey() }
         // Do not leak one account's peer list into the next account's offline
         // view.
         appContext.getSharedPreferences(PEER_CACHE_PREFS, Context.MODE_PRIVATE)
