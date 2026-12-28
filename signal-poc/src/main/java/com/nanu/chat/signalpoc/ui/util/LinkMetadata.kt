@@ -33,9 +33,18 @@ object LinkMetadata {
 
     private const val CACHE_TTL_MS = 15 * 60 * 1000L
     private const val MAX_HTML_CHARS = 200_000
-    private const val USER_AGENT =
+    /**
+     * Some sites (Facebook share links in particular) reject a plain mobile
+     * Chrome request while returning compact OpenGraph HTML to WhatsApp's
+     * crawler user agent. Try the browser agent first for general pages, then
+     * the WhatsApp crawler agent, then Facebook's external hit crawler.
+     */
+    private val USER_AGENTS = listOf(
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) " +
-            "Chrome/120.0 Mobile Safari/537.36"
+            "Chrome/120.0 Mobile Safari/537.36",
+        "WhatsApp/2.26.46.82 A",
+        "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+    )
 
     private data class Entry(val preview: Preview?, val fetchedAt: Long)
 
@@ -70,10 +79,23 @@ object LinkMetadata {
         return null
     }
 
+    /**
+     * Android only resolves an implicit VIEW intent for the lower-case
+     * `http`/`https` scheme. Auto-capitalised text (e.g. a keyboard turning the
+     * first character of a pasted URL into `Https://`) otherwise produces a
+     * START that silently matches nothing, so normalise the scheme here.
+     */
+    fun normalizeUrl(raw: String): String = when {
+        raw.startsWith("https://", ignoreCase = true) -> "https://" + raw.substring(8)
+        raw.startsWith("http://", ignoreCase = true) -> "http://" + raw.substring(7)
+        else -> raw
+    }
+
     private fun trimTrailing(raw: String): String? {
         val cleaned = raw.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'')
         val schemeEnd = cleaned.indexOf("://")
         return cleaned.takeIf { schemeEnd > 0 && cleaned.length > schemeEnd + 3 }
+            ?.let(::normalizeUrl)
     }
 
     /** Cached metadata, fetched on first use. */
@@ -87,16 +109,25 @@ object LinkMetadata {
         return preview
     }
 
-    private fun download(url: String): Preview? = runCatching {
+    private fun download(url: String): Preview? {
+        for (agent in USER_AGENTS) {
+            val preview = runCatching { downloadWithAgent(url, agent) }.getOrNull()
+            if (preview != null) return preview
+        }
+        return null
+    }
+
+    private fun downloadWithAgent(url: String, userAgent: String): Preview? {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6_000
-            readTimeout = 6_000
+            connectTimeout = 7_000
+            readTimeout = 7_000
             instanceFollowRedirects = true
             requestMethod = "GET"
-            setRequestProperty("User-Agent", USER_AGENT)
+            setRequestProperty("User-Agent", userAgent)
             setRequestProperty("Accept", "text/html,application/xhtml+xml")
+            setRequestProperty("Accept-Language", "en-US,en;q=0.9")
         }
-        connection.inputStream.use { stream ->
+        return connection.inputStream.use { stream ->
             val builder = StringBuilder()
             stream.bufferedReader().use { reader ->
                 val buffer = CharArray(8 * 1024)
@@ -108,7 +139,7 @@ object LinkMetadata {
             }
             parse(url, builder.toString())
         }
-    }.getOrNull()
+    }
 
     private fun parse(url: String, html: String): Preview? {
         val meta = mutableMapOf<String, String>()
@@ -141,11 +172,16 @@ object LinkMetadata {
 
     /** Absolute URL for a possibly relative og:image value. */
     private fun absolute(base: String, candidate: String): String? = runCatching {
-        if (candidate.startsWith("http://") || candidate.startsWith("https://")) {
-            candidate
-        } else {
-            val uri = Uri.parse(base)
-            uri.buildUpon().path(candidate).build().toString()
+        when {
+            candidate.startsWith("http://") || candidate.startsWith("https://") -> candidate
+            candidate.startsWith("//") -> {
+                val scheme = Uri.parse(base).scheme ?: "https"
+                "$scheme:$candidate"
+            }
+            else -> {
+                val uri = Uri.parse(base)
+                uri.buildUpon().path(candidate).build().toString()
+            }
         }
     }.getOrNull()
 
@@ -158,15 +194,27 @@ object LinkMetadata {
         return attrs
     }
 
-    private fun decodeEntities(value: String): String = value
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
+    private val NUMERIC_ENTITY = Regex("""&#(x?)([0-9A-Fa-f]+);""")
+
+    private fun decodeEntities(value: String): String {
+        var decoded = NUMERIC_ENTITY.replace(value) { match ->
+            val hex = match.groupValues[1].isNotEmpty()
+            val code = match.groupValues[2].toIntOrNull(if (hex) 16 else 10)
+            if (code != null && Character.isValidCodePoint(code)) {
+                String(Character.toChars(code))
+            } else {
+                match.value
+            }
+        }
+        decoded = decoded
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+        return decoded
+    }
 
     private val META_TAG = Regex("""<meta\b[^>]*>""", RegexOption.IGNORE_CASE)
     private val TITLE_TAG = Regex(

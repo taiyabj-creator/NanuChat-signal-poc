@@ -79,18 +79,42 @@ fun formatFullStamp(timestamp: Long): String =
     SimpleDateFormat("d MMM yyyy, HH:mm:ss", Locale.getDefault())
         .format(Date(toEpochMillis(timestamp)))
 
-/** "Last seen" format for presence: "Last seen HH:mm" or "Last seen DD/MM/YY". */
+/**
+ * Full "last seen" copy used in the profile sheet and as the transient first
+ * line in the chat header, matching WhatsApp's wording:
+ * "last seen today at 9:15 pm", "last seen yesterday at 9:15 pm",
+ * "last seen Mon at 9:15 pm", or "last seen 28/12/25".
+ */
 fun formatLastSeen(timestamp: Long): String {
     val millis = toEpochMillis(timestamp)
     val now = Calendar.getInstance()
     val then = Calendar.getInstance().apply { timeInMillis = millis }
 
     return when {
-        isSameDay(now, then) -> "Last seen ${formatClock(timestamp)}"
-        isYesterday(now, then) -> "Last seen Yesterday ${formatClock(timestamp)}"
+        isSameDay(now, then) -> "last seen today at ${formatClock(timestamp)}"
+        isYesterday(now, then) -> "last seen yesterday at ${formatClock(timestamp)}"
         now.get(Calendar.YEAR) == then.get(Calendar.YEAR) ->
-            "Last seen ${SimpleDateFormat("EEE HH:mm", Locale.getDefault()).format(Date(millis))}"
-        else -> "Last seen ${SimpleDateFormat("dd/MM/yy HH:mm", Locale.getDefault()).format(Date(millis))}"
+            "last seen ${SimpleDateFormat("EEE", Locale.getDefault()).format(Date(millis))} at ${formatClock(timestamp)}"
+        else -> "last seen ${SimpleDateFormat("dd/MM/yy", Locale.getDefault()).format(Date(millis))}"
+    }
+}
+
+/**
+ * Short "last seen" that the chat header collapses to after the full line
+ * slides towards the avatar, like WhatsApp: just the clock for today,
+ * "Yesterday" / weekday for recent days, or the date for older ones.
+ */
+fun formatLastSeenShort(timestamp: Long): String {
+    val millis = toEpochMillis(timestamp)
+    val now = Calendar.getInstance()
+    val then = Calendar.getInstance().apply { timeInMillis = millis }
+
+    return when {
+        isSameDay(now, then) -> formatClock(timestamp)
+        isYesterday(now, then) -> "Yesterday"
+        now.get(Calendar.YEAR) == then.get(Calendar.YEAR) ->
+            SimpleDateFormat("EEE", Locale.getDefault()).format(Date(millis))
+        else -> SimpleDateFormat("dd/MM/yy", Locale.getDefault()).format(Date(millis))
     }
 }
 

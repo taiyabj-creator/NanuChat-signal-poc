@@ -1,5 +1,11 @@
 package com.nanu.chat.signalpoc.ui.screen
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -28,6 +34,7 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,6 +53,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.heightIn
@@ -66,6 +74,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Call
@@ -115,6 +124,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -129,6 +139,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -263,6 +274,7 @@ import com.nanu.chat.signalpoc.ui.util.formatClock
 import com.nanu.chat.signalpoc.ui.util.formatDayHeader
 import com.nanu.chat.signalpoc.ui.util.formatFullStamp
 import com.nanu.chat.signalpoc.ui.util.formatLastSeen
+import com.nanu.chat.signalpoc.ui.util.formatLastSeenShort
 import com.nanu.chat.signalpoc.ui.util.toEpochMillis
 import com.nanu.chat.signalpoc.ui.util.LinkMetadata
 import com.nanu.chat.signalpoc.ui.util.loadAvatarBytes
@@ -1641,201 +1653,240 @@ fun ChatScreen(
                             )
                         )
                     } else {
-                        TopAppBar(
-                            navigationIcon = {
-                                IconButton(onClick = {
-                                    keyboardDriver.hideAll()
-                                    onBack()
-                                }) {
+                        // WhatsApp-measured header: 56dp tall, 48dp back and
+                        // avatar slots, then 48/48/40dp call and menu actions.
+                        // The title column gets exactly 128dp, enough for the
+                        // full "last seen today at ..." line before it collapses
+                        // to the clock only.
+                        Surface(
+                            color = MaterialTheme.colorScheme.background,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .statusBarsPadding()
+                                    .height(56.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        keyboardDriver.hideAll()
+                                        onBack()
+                                    },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                                         contentDescription = "Back",
                                         tint = Mist
                                     )
                                 }
-                            },
-                            title = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .clickable { showPeerAvatar = true },
+                                    contentAlignment = Alignment.Center
+                                ) {
                                     UserAvatar(
                                         name = peerName,
                                         userId = viewModel.peerId,
                                         store = viewModel.avatars,
-                                        size = 40.dp,
-                                        modifier = Modifier.clickable { showPeerAvatar = true }
+                                        size = 40.dp
                                     )
-                                    Spacer(Modifier.width(10.dp))
-                                    Column(
-                                        modifier = Modifier.clickable { showProfile = true }
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(start = 4.dp)
+                                        .clickable { showProfile = true }
+                                ) {
+                                    Text(
+                                        text = peerName,
+                                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp, lineHeight = 23.sp),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    // Presence is reciprocal: when either side hides online
+                                    // status, the header falls back to the encryption label.
+                                    // Like WhatsApp, the full "last seen today at ..." line
+                                    // shows briefly, then slides towards the avatar leaving
+                                    // only the clock, so the header stays one line tall.
+                                    val presenceShared = presenceVisible && ready?.peerPresenceVisible != false
+                                    val lastSeenAt = peerPresence?.lastSeenAt
+                                    val showLastSeen = presenceShared &&
+                                        !peerTyping &&
+                                        peerPresence?.online != true &&
+                                        peerPresence?.presenceVisible == true &&
+                                        lastSeenAt != null
+                                    var lastSeenCollapsed by remember(
+                                        lastSeenAt,
+                                        peerTyping,
+                                        peerPresence?.online,
+                                        peerPresence?.presenceVisible,
+                                        presenceShared
+                                    ) { mutableStateOf(false) }
+                                    LaunchedEffect(
+                                        lastSeenAt,
+                                        peerTyping,
+                                        peerPresence?.online,
+                                        peerPresence?.presenceVisible,
+                                        presenceShared
                                     ) {
-                                        Text(
-                                            text = peerName,
-                                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        // Show typing indicator below name, smaller like WhatsApp/Telegram
-                                        // Presence is reciprocal: when either side hides online
-                                        // status, the header falls back to the encryption label.
-                                        val presenceShared = presenceVisible && ready?.peerPresenceVisible != false
-                                        val statusText = when {
-                                            peerTyping -> "typing…"
-                                            !presenceShared -> if (ready?.connected == true) "End-to-end encrypted" else "Reconnecting…"
-                                            peerPresence?.online == true -> "online"
-                                            peerPresence?.presenceVisible == true -> peerPresence?.lastSeenAt?.let { formatLastSeen(it) }
-                                            else -> if (ready?.connected == true) "End-to-end encrypted" else "Reconnecting…"
+                                        lastSeenCollapsed = false
+                                        if (showLastSeen) {
+                                            delay(2_200)
+                                            lastSeenCollapsed = true
+                                        }
+                                    }
+                                    val fallback = if (ready?.connected == true) {
+                                        "End-to-end encrypted"
+                                    } else {
+                                        "Reconnecting\u2026"
+                                    }
+                                    val statusText = when {
+                                        peerTyping -> "typing\u2026"
+                                        !presenceShared -> fallback
+                                        peerPresence?.online == true -> "online"
+                                        showLastSeen && lastSeenAt != null -> {
+                                            if (lastSeenCollapsed) {
+                                                formatLastSeenShort(lastSeenAt)
+                                            } else {
+                                                formatLastSeen(lastSeenAt)
+                                            }
+                                        }
+                                        else -> fallback
+                                    }
+                                    val statusColor = when {
+                                        peerTyping -> Mint
+                                        presenceShared && peerPresence?.online == true -> Mint
+                                        else -> MistMuted
+                                    }
+                                    AnimatedContent(
+                                        targetState = statusText,
+                                        modifier = Modifier.height(16.dp),
+                                        contentAlignment = Alignment.CenterStart,
+                                        transitionSpec = {
+                                            (slideInHorizontally(tween(260)) { it / 2 } +
+                                                fadeIn(tween(200, delayMillis = 60))) togetherWith
+                                                (slideOutHorizontally(tween(260)) { -it / 2 } +
+                                                    fadeOut(tween(160)))
+                                        },
+                                        label = "presenceStatus"
+                                    ) { text ->
+                                        // The expanded "last seen yesterday at ..."
+                                        // line is the longest header string; at
+                                        // 8.8sp it fits the 128dp title column
+                                        // without an ellipsis. Short statuses use
+                                        // WhatsApp's 13sp subtitle.
+                                        val expandedLastSeen = text.startsWith("last seen ")
+                                        val statusStyle = if (expandedLastSeen) {
+                                            MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 8.8.sp,
+                                                lineHeight = 12.sp,
+                                                letterSpacing = 0.sp
+                                            )
+                                        } else {
+                                            MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 13.sp,
+                                                lineHeight = 16.sp,
+                                                letterSpacing = 0.sp
+                                            )
                                         }
                                         Text(
-                                            text = statusText ?: if (ready?.connected == true) "End-to-end encrypted" else "Reconnecting…",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
-                                            color = when {
-                                                peerTyping -> Mint
-                                                presenceShared && peerPresence?.online == true -> Mint
-                                                else -> MistMuted
-                                            }
+                                            text = text,
+                                            style = statusStyle,
+                                            color = statusColor,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
-                            },
-                            actions = {
-                                IconButton(onClick = { startCall(false) }) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Call,
-                                        contentDescription = "Voice call",
-                                        tint = MistMuted
-                                    )
-                                }
-                                IconButton(onClick = { startCall(true) }) {
+                                IconButton(
+                                    onClick = { startCall(true) },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
                                     Icon(
                                         imageVector = Icons.Filled.Videocam,
                                         contentDescription = "Video call",
                                         tint = MistMuted
                                     )
                                 }
-                                Box {
-                                    IconButton(onClick = { topMenuOpen = true }) {
-                                        Icon(
-                                            imageVector = Icons.Filled.MoreVert,
-                                            contentDescription = "Chat options",
-                                            tint = MistMuted
-                                        )
-                                    }
-                                    DropdownMenu(
-                                        expanded = topMenuOpen,
-                                        onDismissRequest = { topMenuOpen = false }
-                                    ) {
-                                        DropdownMenuItem(
-                                            text = { Text("Search") },
-                                            leadingIcon = {
-                                                Icon(Icons.Filled.Search, contentDescription = null)
-                                            },
-                                            onClick = {
-                                                topMenuOpen = false
-                                                viewModel.openSearch()
-                                            }
-                                        )
-                                        // Mirrors WhatsApp's conversation overflow,
-                                        // in the same order, with the same wording.
-                                        DropdownMenuItem(
-                                            text = { Text("View contact") },
-                                            leadingIcon = {
-                                                Icon(Icons.Filled.Person, contentDescription = null)
-                                            },
-                                            onClick = {
-                                                topMenuOpen = false
-                                                showProfile = true
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Media, links, and docs") },
-                                            leadingIcon = {
-                                                Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
-                                            },
-                                            onClick = {
-                                                topMenuOpen = false
-                                                val newest = photos.lastOrNull()
-                                                if (newest == null) {
-                                                    android.widget.Toast.makeText(
-                                                        context,
-                                                        "No media in this chat yet",
-                                                        android.widget.Toast.LENGTH_SHORT
-                                                    ).show()
-                                                } else {
-                                                    viewerFor = newest
-                                                }
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Search") },
-                                            leadingIcon = {
-                                                Icon(Icons.Filled.Search, contentDescription = null)
-                                            },
-                                            onClick = {
-                                                topMenuOpen = false
-                                                viewModel.openSearch()
-                                            }
-                                        )
-                                        HorizontalDivider()
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    if (muted) "Unmute notifications"
-                                                    else "Mute notifications"
-                                                )
-                                            },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = if (muted) {
-                                                        Icons.Filled.NotificationsActive
-                                                    } else {
-                                                        Icons.Filled.NotificationsOff
-                                                    },
-                                                    contentDescription = null
-                                                )
-                                            },
-                                            onClick = {
-                                                topMenuOpen = false
-                                                viewModel.setMuted(!muted)
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Disappearing messages") },
-                                            leadingIcon = {
-                                                Icon(Icons.Filled.Timer, contentDescription = null)
-                                            },
-                                            onClick = {
-                                                topMenuOpen = false
-                                                showDisappearingInfo = true
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Wallpaper") },
-                                            leadingIcon = {
-                                                Icon(Icons.Filled.Image, contentDescription = null)
-                                            },
-                                            onClick = {
-                                                topMenuOpen = false
-                                                showWallpaperPicker = true
-                                            }
-                                        )
-                                        HorizontalDivider()
-                                        DropdownMenuItem(
-                                            text = { Text("More") },
-                                            leadingIcon = {
-                                                Icon(Icons.Filled.MoreHoriz, contentDescription = null)
-                                            },
-                                            onClick = {
-                                                topMenuOpen = false
-                                                showMoreActions = true
-                                            }
-                                        )
-                                    }
+                                IconButton(
+                                    onClick = { startCall(false) },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Call,
+                                        contentDescription = "Voice call",
+                                        tint = MistMuted
+                                    )
                                 }
-                            },
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.background,
-                                titleContentColor = MaterialTheme.colorScheme.onBackground
-                            )
-                        )
+                                Box(
+                                    modifier = Modifier.size(40.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CompositionLocalProvider(
+                                        LocalMinimumInteractiveComponentSize provides 40.dp
+                                    ) {
+                                        IconButton(
+                                            onClick = { topMenuOpen = true },
+                                            modifier = Modifier.size(40.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.MoreVert,
+                                                contentDescription = "Chat options",
+                                                tint = MistMuted
+                                            )
+                                        }
+                                    }
+                                    WhatsAppChatMenu(
+                                        expanded = topMenuOpen,
+                                        onDismissRequest = { topMenuOpen = false },
+                                        muted = muted,
+                                        onViewContact = {
+                                            topMenuOpen = false
+                                            showProfile = true
+                                        },
+                                        onMedia = {
+                                            topMenuOpen = false
+                                            val newest = photos.lastOrNull()
+                                            if (newest == null) {
+                                                android.widget.Toast.makeText(
+                                                    context,
+                                                    "No media in this chat yet",
+                                                    android.widget.Toast.LENGTH_SHORT
+                                                ).show()
+                                            } else {
+                                                viewerFor = newest
+                                            }
+                                        },
+                                        onSearch = {
+                                            topMenuOpen = false
+                                            viewModel.openSearch()
+                                        },
+                                        onToggleMute = {
+                                            topMenuOpen = false
+                                            viewModel.setMuted(!muted)
+                                        },
+                                        onDisappearing = {
+                                            topMenuOpen = false
+                                            showDisappearingInfo = true
+                                        },
+                                        onWallpaper = {
+                                            topMenuOpen = false
+                                            showWallpaperPicker = true
+                                        },
+                                        onMore = {
+                                            topMenuOpen = false
+                                            showMoreActions = true
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
                 },
                 bottomBar = {
@@ -3308,14 +3359,13 @@ private fun MessageBubble(
                             color = if (outgoing) SignalOutgoingText else SignalIncomingText
                         )
                     } else {
-                        ClickableTextWithLinks(
+                        LinkBubbleBody(
+                            message = message,
+                            url = linkUrl,
                             text = plainBody,
-                            style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 27.sp),
-                            color = if (outgoing) SignalOutgoingText else SignalIncomingText
+                            textColor = if (outgoing) SignalOutgoingText else SignalIncomingText,
+                            metaColor = if (outgoing) SignalOutgoingMeta else MistMuted
                         )
-                        LinkPreviewCard(url = linkUrl)
-                        Spacer(Modifier.height(4.dp))
-                        MessageFooter(message, modifier = Modifier.align(Alignment.End))
                     }
                 }
             }
@@ -3649,13 +3699,9 @@ private fun ClickableTextWithLinks(
     var layout by remember { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
     val openLink: (String) -> Unit = remember(context) {
         { raw ->
-            // Uri schemes are matched case-insensitively, but some handlers
-            // reject the upper-case form, so normalise it.
-            val url = when {
-                raw.startsWith("https://", ignoreCase = true) -> "https://" + raw.substring(8)
-                raw.startsWith("http://", ignoreCase = true) -> "http://" + raw.substring(7)
-                else -> raw
-            }
+            // Android's VIEW resolver is case-sensitive on the scheme, so
+            // normalise an auto-capitalised "Https://" before launching.
+            val url = LinkMetadata.normalizeUrl(raw)
             runCatching {
                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             }
@@ -3703,67 +3749,234 @@ private fun ClickableTextWithLinks(
 }
 
 /**
- * Link preview card under a text bubble.
- *
- * The OpenGraph lookup happens once per URL (cached for 15 minutes); while it
- * loads, and when it fails, the bubble keeps just the plain text. The request
- * goes straight from the device so the server never sees the link.
+ * WhatsApp-style conversation overflow menu: a compact, rounded, dark/light
+ * surface with icon-free labels and hairline dividers.
  */
 @Composable
-private fun LinkPreviewCard(url: String) {
-    var preview by remember(url) { mutableStateOf<LinkMetadata.Preview?>(null) }
-    LaunchedEffect(url) { preview = LinkMetadata.fetch(url) }
-    val card = preview ?: return
+private fun WhatsAppChatMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    muted: Boolean,
+    onViewContact: () -> Unit,
+    onMedia: () -> Unit,
+    onSearch: () -> Unit,
+    onToggleMute: () -> Unit,
+    onDisappearing: () -> Unit,
+    onWallpaper: () -> Unit,
+    onMore: () -> Unit
+) {
+    val palette = LocalNanuPalette.current
+    val menuColor = if (palette.isDark) Color(0xFF12181C) else Color.White
+    val dividerColor = if (palette.isDark) Color(0xFF283138) else Color(0xFFE9EDEF)
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        modifier = Modifier.width(208.dp),
+        shape = RoundedCornerShape(12.dp),
+        containerColor = menuColor,
+        tonalElevation = 0.dp,
+        shadowElevation = if (palette.isDark) 0.dp else 8.dp
+    ) {
+        WhatsAppMenuRow(
+            text = "View contact",
+            textColor = palette.textPrimary,
+            onClick = onViewContact
+        )
+        WhatsAppMenuRow(
+            text = "Search",
+            textColor = palette.textPrimary,
+            onClick = onSearch
+        )
+        WhatsAppMenuRow(
+            text = "Media, links and docs",
+            textColor = palette.textPrimary,
+            onClick = onMedia
+        )
+        WhatsAppMenuRow(
+            text = if (muted) "Unmute notifications" else "Mute notifications",
+            textColor = palette.textPrimary,
+            onClick = onToggleMute
+        )
+        WhatsAppMenuRow(
+            text = "Disappearing messages",
+            textColor = palette.textPrimary,
+            onClick = onDisappearing
+        )
+        WhatsAppMenuRow(
+            text = "Chat theme",
+            textColor = palette.textPrimary,
+            onClick = onWallpaper
+        )
+        HorizontalDivider(
+            thickness = 0.5.dp,
+            color = dividerColor
+        )
+        WhatsAppMenuRow(
+            text = "More",
+            textColor = palette.textPrimary,
+            onClick = onMore,
+            trailingArrow = true,
+            arrowTint = palette.textSecondary
+        )
+    }
+}
 
+@Composable
+private fun WhatsAppMenuRow(
+    text: String,
+    textColor: Color,
+    onClick: () -> Unit,
+    trailingArrow: Boolean = false,
+    arrowTint: Color = Color.Unspecified
+) {
+    DropdownMenuItem(
+        text = {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyLarge.copy(
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Normal
+                ),
+                color = textColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        trailingIcon = if (trailingArrow) {
+            {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = arrowTint,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        } else {
+            null
+        },
+        onClick = onClick,
+        modifier = Modifier.height(48.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 12.dp)
+    )
+}
+
+/**
+ * Text message containing a URL. Fetches the OpenGraph card once per URL and
+ * mimics WhatsApp: a URL-only message swaps the raw URL for the rich preview
+ * card once it loads, while mixed text keeps its caption above the card. Any
+ * lookup failure leaves the plain tappable text untouched.
+ */
+@Composable
+private fun ColumnScope.LinkBubbleBody(
+    message: ChatMessageEntity,
+    url: String,
+    text: String,
+    textColor: Color,
+    metaColor: Color
+) {
+    var preview by remember(url) { mutableStateOf<LinkMetadata.Preview?>(null) }
+    var loaded by remember(url) { mutableStateOf(false) }
+    LaunchedEffect(url) {
+        loaded = false
+        preview = LinkMetadata.fetch(url)
+        loaded = true
+    }
+    val onlyUrl = remember(text, url) {
+        text.trim().trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'')
+            .equals(url, ignoreCase = true)
+    }
+    if (!onlyUrl || !loaded || preview == null) {
+        ClickableTextWithLinks(
+            text = text,
+            style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 27.sp),
+            color = textColor
+        )
+    }
+    preview?.let { card ->
+        LinkPreviewCard(
+            preview = card,
+            url = url,
+            textColor = textColor,
+            metaColor = metaColor
+        )
+    }
+    Spacer(Modifier.height(4.dp))
+    MessageFooter(message, modifier = Modifier.align(Alignment.End))
+}
+
+/**
+ * WhatsApp-style link preview card: rounded full-width thumbnail followed by
+ * the title, description and a link glyph + domain row.
+ */
+@Composable
+private fun LinkPreviewCard(
+    preview: LinkMetadata.Preview,
+    url: String,
+    textColor: Color,
+    metaColor: Color
+) {
     val context = LocalContext.current
     val open: () -> Unit = {
         runCatching {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(LinkMetadata.normalizeUrl(url)))
+            )
         }
     }
-    Row(
+    Column(
         modifier = Modifier
             .padding(top = 6.dp)
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color.Black.copy(alpha = 0.06f))
+            .width(190.dp)
             .clickable(onClick = open)
     ) {
-        if (!card.imageUrl.isNullOrBlank()) {
+        preview.imageUrl?.takeIf { it.isNotBlank() }?.let { imageUrl ->
             coil.compose.AsyncImage(
-                model = card.imageUrl,
+                model = imageUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .width(56.dp)
-                    .height(56.dp)
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(RoundedCornerShape(8.dp))
             )
+            Spacer(Modifier.height(8.dp))
         }
-        Column(modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)) {
+        preview.title?.takeIf { it.isNotBlank() }?.let { title ->
             Text(
-                text = (card.siteName ?: card.domain).uppercase(),
-                style = MaterialTheme.typography.labelSmall,
-                color = Mint,
-                maxLines = 1
+                text = title,
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp, lineHeight = 19.sp),
+                fontWeight = FontWeight.SemiBold,
+                color = textColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
-            card.title?.let { title ->
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            card.description?.let { description ->
-                Text(
-                    text = description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MistMuted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Spacer(Modifier.height(2.dp))
+        }
+        preview.description?.takeIf { it.isNotBlank() }?.let { description ->
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 17.sp),
+                color = metaColor,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Filled.Link,
+                contentDescription = null,
+                tint = metaColor,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = preview.domain,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
+                color = metaColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -5451,7 +5664,11 @@ private fun ComposerLinkPreview(
     val mutedColor = if (dark) Color(0xFF8D9599) else Color(0xFF667781)
     val accent = if (dark) Color(0xFF25D366) else Color(0xFF128C7E)
     val open: () -> Unit = {
-        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(LinkMetadata.normalizeUrl(url)))
+            )
+        }
     }
     Row(
         modifier = Modifier
