@@ -2,10 +2,12 @@
 
 ## Legal and documentation
 
-- `TERMS.md` is the authoritative legal notice (AS-IS, no warranty, limitation
-  of liability, indemnification, user/self-hoster responsibility for use, local
-  law compliance and message content). Keep it in sync with the server
-  repository's `TERMS.md`.
+- The Android client is licensed under **AGPL-3.0-only**: keep canonical
+  `LICENSE`, `NOTICE`, `TERMS.md` and comprehensive `THIRD_PARTY_NOTICES.md`
+  (including complete original libsignal acknowledgments) accurate and
+  preserve upstream copyright notices. `TERMS.md` must remain AGPL-compatible
+  and must not restrict AGPL rights. The server repository is separately
+  proprietary; do not sync its license/terms over this repository.
 - `README.md` is the current overview, features and build guide. Update it
   when flavours, dependencies, storage, features or build steps change.
 - `docs/REMAINING-WORK.md` tracks current verification gaps/known follow-ups.
@@ -21,9 +23,9 @@ Every feature addition, behaviour change, or bug fix must bump the app version i
 - **Bug fix** — bump `versionName` patch: `1.1` → `1.1.1`
 - Always increment `versionCode` by 1
 
-The Settings → Help → Version row reads `BuildConfig.VERSION_NAME`, so the UI
+The Settings → About → Version row reads `BuildConfig.VERSION_NAME`, so the UI
 updates automatically. Do not ship a build without a version bump. Current
-version: `1.33.0` (`versionCode 69`).
+version: `1.34.0` (`versionCode 70`).
 
 ## Build flavours
 
@@ -51,15 +53,17 @@ incremental and slow. A/B/C flavour builds live under
 ## Build secrets and ignored files
 
 Never commit `google-services.json`, `local.properties`, `*.jks`/`*.keystore`,
-release passwords, `giphy.api.key` or the Gradle wrapper jar/scripts unless
-explicitly deciding to publish them. The build requires:
+release passwords, `giphy.api.key`, Firebase service-account JSON or server
+credentials. The Gradle wrapper (`gradlew`, `gradlew.bat`,
+`gradle/wrapper/gradle-wrapper.jar` and properties) is intentionally tracked
+for reproducible public source builds. The build requires:
 
 - `signal-poc/google-services.json` (own Firebase project) because the
   `com.google.gms.google-services` plugin is applied unconditionally
 - `local.properties` with `sdk.dir` and optional `giphy.api.key`
 - `nanuchat-release.jks` at repo root plus `RELEASE_STORE_PASSWORD` /
-  `RELEASE_KEY_PASSWORD` project properties for release signing
-- Gradle wrapper scripts/jar in local checkouts (currently ignored)
+  `RELEASE_KEY_PASSWORD` project properties for release signing (your own
+  keystore; never publish it)
 
 ## Architecture map
 

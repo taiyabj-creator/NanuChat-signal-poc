@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Fingerprint
@@ -148,7 +149,7 @@ import java.util.Locale
 
 /**
  * Settings tab, laid out like WhatsApp's: a tappable profile header followed by
- * grouped rows (Privacy, Chats, Notifications, Storage and data, Help). Every
+ * grouped rows (Privacy, Chats, Notifications, Storage and data, About). Every
  * row keeps the existing behaviour; only the presentation changed.
  */
 /** Top-level settings categories, mirroring WhatsApp's menu → sub-menu layout. */
@@ -163,7 +164,7 @@ private enum class SettingsSection(
     Chats("Chats", "Theme, wallpaper and backup", Icons.Filled.Palette),
     Notifications("Notifications", "Message tone and alerts", Icons.Filled.Notifications),
     Storage("Storage and data", "Auto-download and backups", Icons.Filled.Storage),
-    Help("Help", "Version and encryption", Icons.Filled.Info)
+    About("About", "Version, licenses and encryption", Icons.Filled.Info)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -197,7 +198,9 @@ fun SettingsScreen(
     var query by remember { mutableStateOf("") }
     // Which sub-page is open, or null for the top-level menu.
     var openSection by remember { mutableStateOf<SettingsSection?>(null) }
-    BackHandler(enabled = openSection != null) { openSection = null }
+    var legalOpen by remember { mutableStateOf(false) }
+    BackHandler(enabled = openSection != null && !legalOpen) { openSection = null }
+    BackHandler(enabled = legalOpen) { legalOpen = false }
     val devices by viewModel.devices.collectAsStateWithLifecycle()
     val devicesLoading by viewModel.devicesLoading.collectAsStateWithLifecycle()
     val pairing by viewModel.pairing.collectAsStateWithLifecycle()
@@ -334,7 +337,12 @@ fun SettingsScreen(
         "Storage and data", "Download from server", "Daily backup",
         "Last backup", "Media auto-download"
     ) || (!isProdFlavor && show("Server", state.serverUrl))
-    val showHelp = show("Help", "Version", "End-to-end encrypted", "Sign out")
+    val showAbout = show("About", "Version", "Open-source licenses", "End-to-end encrypted", "Sign out")
+
+    if (legalOpen) {
+        LegalScreen(onBack = { legalOpen = false })
+        return
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         // The existing Settings backdrop now spans the whole screen instead of
@@ -868,7 +876,7 @@ fun SettingsScreen(
                 }
             }
 
-            if (openSection == SettingsSection.Help && showHelp) {
+            if (openSection == SettingsSection.About && showAbout) {
                 item { SettingsGroupHeader("About") }
                 item {
                     SettingsGroup {
@@ -877,6 +885,13 @@ fun SettingsScreen(
                             title = "Version",
                             subtitle = "${BuildConfig.VERSION_NAME} (${BuildConfig.FLAVOR})",
                             trailing = {}
+                        )
+                        SettingsDivider()
+                        SettingsRow(
+                            icon = Icons.Filled.Description,
+                            title = "Open-source licenses",
+                            subtitle = "AGPL license, third-party notices and libsignal acknowledgments",
+                            onClick = { legalOpen = true }
                         )
                     }
                 }

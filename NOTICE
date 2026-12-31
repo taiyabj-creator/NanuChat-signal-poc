@@ -1,0 +1,49 @@
+NanuChat — Android Client
+Copyright (c) 2026 AHM Taiyab Jamal
+
+This repository and the Android application built from it are licensed under
+the GNU Affero General Public License, version 3 only (AGPL-3.0-only). See
+LICENSE for the complete license text.
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 of the License only. This program is distributed
+in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
+implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
+the GNU Affero General Public License for more details.
+
+Modification notice: NanuChat Android Client is a modified application
+developed by AHM Taiyab Jamal, last modified on 31 December 2026. This version
+incorporates custom application code, branding, resources and integration of
+third-party components. Source code for this version and instructions for
+building it are available from the public repository:
+
+https://github.com/taiyabj-creator/NanuChat-signal-poc
+
+Corresponding Source for released APKs is provided through the tagged source
+releases in that repository. Any redistributor of this application or a
+modified version must preserve this NOTICE, the LICENSE and the third-party
+notices, and must comply with the source-availability requirements of the
+AGPL-3.0-only.
+
+Third-party components include, without limitation:
+
+- libsignal-android and libsignal-client 0.86.5, Copyright Signal Messenger,
+  LLC, licensed under AGPL-3.0-only. See the acknowledgments bundled in the app
+  and in THIRD_PARTY_NOTICES.md.
+- Emoji artwork from Signal Android, Copyright Signal Messenger, LLC, licensed
+  under AGPL-3.0-only.
+- SQLCipher Community Edition for Android (net.zetetic:android-database-
+  sqlcipher 4.5.4), Copyright (c) Zetetic LLC, licensed under the BSD 3-Clause
+  License. SQLite is in the public domain.
+- AndroidX, Jetpack Compose, Kotlin, Firebase, Guava, Tink, OkHttp, Coil,
+  ZXing and other libraries under their respective licenses.
+
+Complete third-party notices, license texts, and the original libsignal
+acknowledgments are in THIRD_PARTY_NOTICES.md and are also accessible in the
+app under Settings → About → Open-source licenses, and the libsignal
+acknowledgments asset is packaged from the libsignal-android AAR.
+
+NanuChat is an independent project and is not affiliated with, endorsed by or
+sponsored by Signal Messenger, LLC, WhatsApp, Meta Platforms, Inc., Google LLC,
+Zetetic LLC or any other third party.

@@ -4,8 +4,6 @@
 build/
 .gradle/
 .kotlin/
-/gradlew
-/gradlew.bat
 /local.properties
 *.log
 *.jar
@@ -80,8 +78,9 @@ build_*.bat
 build_*.ps1
 build.cmd
 build.gradle
-# ...but the module build script must be version-controlled: it carries the
-# per-flavour DEFAULT_SERVER_URL (the production endpoint is baked in there).
+# ...but the root and module build scripts must be version-controlled: the
+# module script carries the per-flavour DEFAULT_SERVER_URL.
+!/build.gradle
 !signal-poc/build.gradle
 
 # Analysis scripts
@@ -91,3 +90,8 @@ build.gradle
 
 # Keys
 keys.txt
+
+# Gradle wrapper (required for reproducible public source builds)
+!/gradlew
+!/gradlew.bat
+!gradle/wrapper/gradle-wrapper.jar

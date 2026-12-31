@@ -16,8 +16,8 @@ android {
         targetSdk 34
         // Version policy: every feature or bug fix must bump versionCode and
         // versionName (minor for features, patch for fixes). See AGENTS.md.
-        versionCode 69
-        versionName "1.33.0"
+        versionCode 70
+        versionName "1.34.0"
 
         // Only the arm64-v8a native libraries are needed for the target device;
         // this keeps the debug APK small enough to install quickly.
@@ -119,9 +119,8 @@ android {
         // Remove Windows desktop natives from libsignal-client JAR (~35 MB)
         exclude 'signal_jni_amd64.dll'
         exclude 'signal_jni_testing_amd64.dll'
-        // Remove unused acknowledgments
-        exclude 'assets/acknowledgments/libsignal-testing.md'
-        exclude 'assets/acknowledgments/libsignal.md'
+        // Production libsignal.md is bundled and shown under
+        // Settings -> About -> Open-source licenses.
     }
 
     buildFeatures {
@@ -137,6 +136,44 @@ android {
 
     kotlinOptions {
         jvmTarget = '17'
+    }
+
+    // Bundle the repository-root legal documents as APK assets so the in-app
+    // legal screen always matches the checked-in LICENSE/NOTICE/TERMS/notices.
+    sourceSets {
+        main {
+            assets.srcDirs += layout.buildDirectory.dir('generated/legalAssets').get().asFile
+        }
+    }
+}
+
+tasks.register('syncLegalAssets', Sync) {
+    into layout.buildDirectory.dir('generated/legalAssets/legal')
+    from(rootProject.file('LICENSE')) { rename { 'LICENSE.txt' } }
+    from(rootProject.file('NOTICE')) { rename { 'NOTICE.txt' } }
+    from(rootProject.file('THIRD_PARTY_NOTICES.md'))
+    from(rootProject.file('TERMS.md'))
+}
+
+tasks.named('preBuild').configure {
+    dependsOn tasks.named('syncLegalAssets')
+}
+
+// Keep the production libsignal acknowledgments asset from the AAR but drop
+// the testing-only acknowledgment (packagingOptions excludes do not apply to
+// merged AAR assets on AGP 8.6).
+tasks.configureEach { task ->
+    if (task.name.startsWith('merge') && task.name.endsWith('Assets')) {
+        task.doLast {
+            task.outputs.files.each { out ->
+                if (out.isDirectory()) {
+                    def testingAck = new File(out, 'acknowledgments/libsignal-testing.md')
+                    if (testingAck.exists()) {
+                        testingAck.delete()
+                    }
+                }
+            }
+        }
     }
 }
 

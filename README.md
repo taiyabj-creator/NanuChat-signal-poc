@@ -4,10 +4,13 @@ Jetpack Compose Android client for **NanuChat**, a self-hosted, end-to-end
 encrypted 1:1 messenger for two people. The Go backend lives in the companion
 repository `NanuChat`.
 
-> **Legal notice:** NanuChat is experimental, self-hosted software provided
-> **AS IS**, without warranty. Users and self-hosters bear full legal
-> responsibility for their own use, compliance with local laws and all message
-> content. Read **[TERMS.md](TERMS.md)** before using or distributing the app.
+> **Legal notice:** The NanuChat Android Client is licensed under **GNU Affero
+> General Public License version 3 only (AGPL-3.0-only)**. See
+> **[LICENSE](LICENSE)**, **[NOTICE](NOTICE)** and
+> **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**. It is provided **AS IS**,
+> without warranty; read **[TERMS.md](TERMS.md)** before using or distributing
+> the app. The public source repository is
+> https://github.com/taiyabj-creator/NanuChat-signal-poc.
 
 ## Features
 
@@ -46,7 +49,7 @@ repository `NanuChat`.
 
 ```
 signal-poc/
-  build.gradle                       Flavours, signing, version (current 1.33.0 / 69)
+  build.gradle                       Flavours, signing, version (current 1.34.0 / 70)
   src/main/java/com/nanu/chat/signalpoc/
     AppContainer.kt                  DI, session/theme/prefs wiring
     MainActivity.kt                  Compose host, navigation, lock
@@ -58,11 +61,12 @@ signal-poc/
     fcm/                             Messaging service, notifications, reply receiver
     net/ApiClient.kt, WsClient.kt    REST + WebSocket transport
     store/                           Signal protocol store, Keystore passphrase
-    ui/screen/                       Compose screens (Chat, Conversations, Calls, Settings…)
+    ui/screen/                       Compose screens (Chat, Conversations, Calls, Settings, Legal…)
     ui/signal/                       Bubbles, keyboard, media viewer, profile
     ui/theme/                        WhatsApp-style light/dark palettes and wallpaper
     ui/util/                         LinkMetadata, DateTimeUtils, media/voice utilities
   src/main/res/                      Fonts, launcher icons, sounds, XML config
+  src/main/assets/                   Emoji artwork and app resources
   src/prodRelease/AndroidManifest.xml
 ```
 
@@ -79,7 +83,7 @@ settings are only shown for `primary` and `clone`. For your own self-hosted
 deployment, change `DEFAULT_SERVER_URL` in `signal-poc/build.gradle` (or pass
 `-PnanuServerUrl=` for dev flavours).
 
-The current version is **1.33.0** (`versionCode 69`).
+The current version is **1.34.0** (`versionCode 70`).
 
 ## Prerequisites
 
@@ -97,13 +101,15 @@ The current version is **1.33.0** (`versionCode 69`).
   keystore configured in `signal-poc/build.gradle`). Never commit keystores or
   passwords.
 
-### Gradle wrapper note
+### Gradle wrapper
 
-The Gradle wrapper scripts (`gradlew`, `gradlew.bat`) and
-`gradle/wrapper/gradle-wrapper.jar` are currently ignored by `.gitignore` and
-are present only in local checkouts. On a fresh clone, generate them with a
-matching local Gradle installation (`gradle wrapper`) before running the
-commands below.
+The Gradle wrapper files (`gradlew`, `gradlew.bat`,
+`gradle/wrapper/gradle-wrapper.jar` and
+`gradle/wrapper/gradle-wrapper.properties`) are included in the repository so a
+fresh clone can build with Gradle 8.9 without a separately installed Gradle.
+The wrapper scripts require JDK 21 and the Android SDK in `local.properties`.
+No keystore, passwords, `google-services.json` or `local.properties` are
+committed; supply your own as described above.
 
 ## Build and test
 
@@ -174,18 +180,56 @@ attachments. Stickers and GIFs must stay out of the gallery.
   view-once media applies `FLAG_SECURE` to block screenshots and screen
   recording.
 
+## Public source distribution
+
+The public source repository is:
+
+**https://github.com/taiyabj-creator/NanuChat-signal-poc**
+
+Each released APK is built from a tagged source commit in this repository; the
+tag matching the `versionName` reported by the app (and the release notes)
+provides the Corresponding Source required by AGPL-3.0-only. Release builds
+must be reproducible from the checked-in wrapper and Gradle configuration with
+the user-supplied prerequisites above (JDK 21, Android SDK, your own
+`google-services.json`, optional Giphy key, and your own signing keystore for a
+signed build). The production server URL is compiled into the `prod` flavour as
+documented in `signal-poc/build.gradle`; no private signing keys, passwords,
+Firebase service-account JSON or production credentials are part of source
+distribution.
+
+The app includes a user-accessible legal screen at **Settings → About →
+Open-source licenses** showing the AGPL license, copyright/modification notice,
+public source link, SQLCipher Community Edition attribution, third-party
+notices, and the complete original libsignal acknowledgments. The legal
+documents are bundled from the repository root into the APK's `assets/legal/`
+directory at build time; the libsignal acknowledgment asset is packaged
+directly from `org.signal:libsignal-android`.
+
 ## Documentation and legal
 
-- [TERMS.md](TERMS.md) — AS-IS disclaimer, limitation of liability, indemnity and user/self-hoster responsibility
+- [LICENSE](LICENSE) — canonical GNU Affero General Public License v3 (AGPL-3.0-only)
+- [NOTICE](NOTICE) — copyright, modification notice, source link and component attributions
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — complete third-party notices, license texts, unverified audio flags and the verbatim libsignal acknowledgments
+- [TERMS.md](TERMS.md) — AGPL-compatible AS-IS disclaimer and user responsibility
 - [AGENTS.md](AGENTS.md) — build, versioning, UI parity, media and testing rules for contributors/agents
 - [docs/REMAINING-WORK.md](docs/REMAINING-WORK.md) — current known verification gaps and follow-ups
-- Server repository: `NanuChat` (Go backend, API/security/encryption docs, deployment guide)
+- Server repository: `NanuChat` (proprietary Go backend; see that repository's `LICENSE` and `TERMS.md`)
+
+## Unresolved asset provenance
+
+The provenance of `signal-poc/src/main/res/raw/call_ringtone.mp3` (SHA-256
+`08b4329d...2509c`) and `signal-poc/src/main/res/raw/call_ringback.wav`
+(SHA-256 `19a96e27...044bb`) has not been verified. They are flagged in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and must be replaced with
+original assets or documented with a compatible license before public
+distribution.
 
 ## License and legal
 
-No license file is currently present in this repository. Until a license is
-added, no rights are granted beyond applicable law and the terms in
-[TERMS.md](TERMS.md). All use is subject to [TERMS.md](TERMS.md), including the
-AS-IS warranty disclaimer, limitation of liability, indemnification and the
-statement that users and self-hosters are solely responsible for their own use,
-local-law compliance and all message content.
+The NanuChat Android Client is free software licensed under **GNU Affero
+General Public License, version 3 only (AGPL-3.0-only)**. You may copy, modify
+and distribute it under the terms of that license. It is provided **AS IS**,
+without warranty; see [LICENSE](LICENSE), [NOTICE](NOTICE) and
+[TERMS.md](TERMS.md). Third-party components (including libsignal, Signal
+Android emoji artwork and SQLCipher Community Edition) remain under their own
+licenses and are attributed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
