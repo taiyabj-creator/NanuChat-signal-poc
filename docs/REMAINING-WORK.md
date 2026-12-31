@@ -1,49 +1,35 @@
-# NanuChat — remaining work, by priority
+# NanuChat — Remaining Work and Verification Gaps
 
-Status legend: `[ ]` todo · `[~]` in progress · `[x]` done & device-verified
+Status as of 29 December 2026 (Android `1.33.0` / `versionCode 69`).
 
-## P0 — broken behaviour users hit every session
+The earlier P0–P3 backlog (emoji skin-tone variants, single reaction per user,
+delete for me/everyone, notification grouping/unread badge, pin banner, chat
+profile menu, media pager, etc.) is implemented in the current build; keep this
+file focused on what is still open or not yet fully verified on device.
 
-### 1. Emoji keyboard
-- [ ] Tapping an emoji inserts every skin-tone variant (e.g. 🤙 → 6 emoji).
-      Root cause: `emoji_data.json` stores variants as an **array per cell**;
-      the loader concatenates them into one string.
-- [ ] Cursor position wrong / text inserted at the end instead of at the caret;
-      backspace ignores the caret.
-- [ ] Categories share one scroll state, so scrolling one page scrolls all.
-- [ ] No way to slide between categories or to reach skin-tone variants.
+## Not yet verified on-device
 
-### 2. Reactions
-- [ ] One reaction per user per message (currently every emoji is kept).
-- [ ] Message must deselect after the reaction is sent.
-- [ ] Quick-reaction strip reorders itself from existing reactions; it must be
-      the fixed default set.
-- [ ] Reacting needs a notification to the message author.
-- [ ] Single pick from the full picker must close the picker (partly works).
+- [ ] **View-once capture protection** — confirm `FLAG_SECURE` blocks
+      screenshots and screen recording on the media viewer and clears/reveals
+      correctly after the view-once item is opened/consumed.
+- [ ] **Read-tick reciprocity** — verify full two-account read-tick behaviour
+      when either account disables read receipts or hides online/last seen
+      (both sender and receiver tick states, all linked devices).
+- [ ] **Secondary-device backup gating** — confirm `DailyBackupWorker` skips on
+      secondary devices and the server returns `403 NOT_PRIMARY_DEVICE` for
+      upload/list/download/delete when attempted manually.
+- [ ] **Primary device offline capture check** — Alice's test device was
+      offline during the last pass; re-run any device checks that need both
+      accounts simultaneously.
+- [ ] **Bluetooth audio routing** — hardware unavailable during earlier call
+      checks; verify Bluetooth headset routing when hardware is available.
 
-### 3. Delete
-- [ ] Delete icon must offer "Delete for me" / "Delete for everyone" for the
-      sender, with a confirmation for both.
+## Follow-ups / polish
 
-## P1 — notifications, presence, unread state
-
-- [ ] One notification per sender, prefixed with the number of new messages;
-      no duplicate banners for the same conversation.
-- [ ] Notifications cleared when the chat opens (id mismatch today).
-- [ ] Unread count badge on the conversation row; cleared once read.
-- [ ] No notifications while that chat is on screen (exists) including reactions.
-- [ ] Leaving the app (not killing it) must mark the user offline.
-
-## P2 — media
-
-- [ ] Full-screen media pager (swipe between photos).
-- [ ] Multi-select photos when sending.
-- [ ] Standard / HD quality choice when sending, WhatsApp-style.
-
-## P3 — navigation & misc
-
-- [ ] Pin actually works + visible pinned banner; pinned messages list.
-- [ ] Tapping the peer name opens a WhatsApp-style menu with the options that
-      exist in NanuChat (view profile, media, search, mute, …).
-- [ ] Swipe-to-reply should focus the composer and open the keyboard.
-- [ ] Server backup: list + restore directly from the server (upload exists).
+- [ ] Server backup list/restore directly from Settings (upload exists; verify
+      restore entry points on both local and server backups).
+- [ ] Confirm disappearing-message behaviour end-to-end across linked devices.
+- [ ] Re-check WhatsApp header/menu/link-card parity after any future theme or
+      typography change; keep light and dark captures for both.
+- [ ] Keep `TERMS.md` in sync between the Android and server repositories when
+      either copy changes.
