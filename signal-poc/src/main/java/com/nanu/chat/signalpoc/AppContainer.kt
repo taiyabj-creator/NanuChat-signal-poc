@@ -717,6 +717,32 @@ class AppContainer(context: Context) {
         prefs.edit().putLong("$KEY_HISTORY_BACKFILL_PREFIX$deviceId", serverId).apply()
     }
 
+    /**
+     * Own-account device IDs this installation has already established Signal
+     * sessions with. A newly linked or re-linked sibling is absent here, which
+     * tells the history backfill to drop any stale local session and let a
+     * fresh PreKey session be negotiated instead of encrypting against keys
+     * from a previous installation of that device.
+     */
+    fun knownLinkedDeviceIds(): Set<String> =
+        prefs.getStringSet(KEY_KNOWN_LINKED_DEVICES, emptySet())?.toSet() ?: emptySet()
+
+    fun rememberLinkedDeviceIds(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        prefs.edit()
+            .putStringSet(KEY_KNOWN_LINKED_DEVICES, knownLinkedDeviceIds() + ids)
+            .apply()
+    }
+
+    /**
+     * Forgets which siblings this installation has a session with, so the
+     * next backfill re-negotiates fresh PreKey sessions. Called after a
+     * sign-in/link because the account's device set may have changed.
+     */
+    fun forgetLinkedDeviceKnowledge() {
+        prefs.edit().remove(KEY_KNOWN_LINKED_DEVICES).apply()
+    }
+
     /** When this device last completed a full history-envelope sweep. */
     fun historySweptAt(): Long = prefs.getLong(KEY_HISTORY_SWEPT_AT, 0L)
 
@@ -733,6 +759,7 @@ class AppContainer(context: Context) {
             .remove(KEY_SYNC_CURSOR)
             .remove(KEY_DELETIONS_SYNCED_AT)
             .remove(KEY_HISTORY_SWEPT_AT)
+            .remove(KEY_KNOWN_LINKED_DEVICES)
             .remove(ApiClient.KEY_IS_PRIMARY_DEVICE)
             .remove(KEY_PRESENCE_VISIBLE)
             .remove(KEY_READ_RECEIPTS)
@@ -815,5 +842,6 @@ class AppContainer(context: Context) {
         private const val KEY_SYNC_CURSOR = "sync_cursor_server_id"
         private const val KEY_HISTORY_SWEPT_AT = "history_swept_at"
         private const val KEY_HISTORY_BACKFILL_PREFIX = "history_backfill_"
+        private const val KEY_KNOWN_LINKED_DEVICES = "known_linked_devices"
     }
 }

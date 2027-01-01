@@ -98,6 +98,9 @@ class LoginViewModel(private val container: AppContainer) : ViewModel() {
         if (container.api.consumeSignalDeviceIdChange()) {
             withContext(Dispatchers.IO) { container.signal.resetAllSessions() }
         }
+        // A link/sign-in may have attached this installation under an existing
+        // device ID whose sibling still holds a stale session; re-negotiate.
+        container.forgetLinkedDeviceKnowledge()
 
         // Cache the backup key derived from the account password on the
         // primary device only; linked devices sync history via Signal and

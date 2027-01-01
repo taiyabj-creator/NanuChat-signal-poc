@@ -135,7 +135,9 @@ data class MessageDto(
     /** libsignal device number of the sender, used for the session address. */
     val senderSignalDeviceId: Int = 1,
     /** True when this ciphertext was backfilled by another own device. */
-    val isHistory: Boolean = false
+    val isHistory: Boolean = false,
+    /** True when `ciphertext` is an envelope addressed to this installation. */
+    val hasEnvelope: Boolean = false
 )
 
 data class MessagesPage(val messages: List<MessageDto>, val hasMore: Boolean)
@@ -702,7 +704,8 @@ class ApiClient(private val prefs: SharedPreferences) {
                 pinnedBy = if (item.isNull("pinned_by")) 0L else item.optLong("pinned_by", 0L),
                 senderDeviceId = item.optString("sender_device_id", ""),
                 senderSignalDeviceId = item.optInt("sender_signal_device_id", 1).takeIf { it > 0 } ?: 1,
-                isHistory = item.optBoolean("is_history", false)
+                isHistory = item.optBoolean("is_history", false),
+                hasEnvelope = item.optBoolean("has_envelope", false)
             )
         }
         return MessagesPage(messages, json.optBoolean("has_more", false))
@@ -745,6 +748,22 @@ class ApiClient(private val prefs: SharedPreferences) {
     /** Asks the account's other linked devices to backfill history for this one. */
     fun requestHistorySync() {
         execute(post("/messages/history/request", JSONObject()), authenticated = true)
+    }
+
+    /**
+     * Reports message IDs whose envelope addressed to this installation could
+     * not be decrypted. The server drops those envelopes and asks the
+     * account's other installations to re-encrypt fresh history copies.
+     */
+    fun invalidateHistoryEnvelopes(messageIds: List<Long>): Int {
+        if (messageIds.isEmpty()) return 0
+        val array = JSONArray()
+        messageIds.forEach { array.put(it) }
+        val json = execute(
+            post("/messages/history/invalidate", JSONObject().put("message_ids", array)),
+            authenticated = true
+        )
+        return json?.optInt("invalidated", 0) ?: 0
     }
 
     /**
