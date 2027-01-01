@@ -90,10 +90,19 @@ data class EmojiCell(
 
   val hasVariants: Boolean get() = variants.size > 1
 
-  /** Unicode name of the base code point, used by the search field. */
+  /**
+   * Upper-case Unicode name of the base code point, used by the search field.
+   * Regional-indicator flag letters (`REGIONAL INDICATOR SYMBOL LETTER X`)
+   * carry no searchable description in this data set and are hidden from
+   * name search so they cannot pollute results for words like "cat".
+   */
   val searchName: String by lazy {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return@lazy ""
-    runCatching { UCharacter.getName(text.codePointAt(0)) }.getOrNull().orEmpty().uppercase()
+    val name = runCatching { UCharacter.getName(text.codePointAt(0)) }
+      .getOrNull()
+      .orEmpty()
+      .uppercase()
+    if (name.startsWith("REGIONAL INDICATOR ")) "" else name
   }
 }
 
@@ -161,11 +170,16 @@ class EmojiCatalog private constructor(
 
   val all: List<EmojiCell> = byCategory.values.flatten()
 
-  /** Case-insensitive search over Unicode names, e.g. "cat" -> CAT FACE. */
+  /**
+   * Case-insensitive search over Unicode names, matched at word boundaries so
+   * "cat" finds CAT FACE / CAT but not words that merely contain the letters.
+   */
   fun search(query: String): List<EmojiCell> {
     val needle = query.trim().uppercase()
     if (needle.isEmpty()) return emptyList()
-    return all.filter { it.searchName.contains(needle) }
+    return all.filter { cell ->
+      cell.searchName.split(' ', '-').any { word -> word.startsWith(needle) }
+    }
   }
 
   companion object {

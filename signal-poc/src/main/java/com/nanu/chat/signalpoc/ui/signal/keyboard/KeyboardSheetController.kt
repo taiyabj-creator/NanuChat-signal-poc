@@ -5,7 +5,10 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -313,19 +316,25 @@ private fun Modifier.sheetGrowOnScroll(controller: KeyboardSheetController): Mod
 private fun Modifier.sheetDragHandle(controller: KeyboardSheetController): Modifier {
   val density = LocalDensity.current
   val handleHeightPx = with(density) { 62.dp.toPx() }
-  return this.pointerInput(controller) {
-    var armed = false
-    detectVerticalDragGestures(
-      onDragStart = { offset -> armed = offset.y <= handleHeightPx },
-      onDragEnd = { armed = false },
-      onDragCancel = { armed = false },
-      onVerticalDrag = { change, dragAmount ->
-        if (armed) {
-          change.consume()
-          controller.dragSheetBy(dragAmount)
-        }
+  return this.pointerInput(controller, handleHeightPx) {
+    awaitEachGesture {
+      val down = awaitFirstDown(requireUnconsumed = false)
+      // Only the handle area resizes the sheet. Returning here without
+      // consuming leaves the rest of the sheet (emoji grid, GIFs, stickers)
+      // free to handle its own vertical drags.
+      if (down.position.y > handleHeightPx) return@awaitEachGesture
+      var overSlop = 0f
+      val dragStart = awaitVerticalTouchSlopOrCancellation(down.id) { change, over ->
+        change.consume()
+        overSlop = over
+      } ?: return@awaitEachGesture
+      controller.dragSheetBy(overSlop)
+      drag(dragStart.id) { change ->
+        val dragAmount = change.position.y - change.previousPosition.y
+        change.consume()
+        controller.dragSheetBy(dragAmount)
       }
-    )
+    }
   }
 }
 
