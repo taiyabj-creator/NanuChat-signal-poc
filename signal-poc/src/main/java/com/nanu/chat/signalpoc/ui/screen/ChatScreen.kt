@@ -233,7 +233,6 @@ import com.nanu.chat.signalpoc.ui.theme.WallpaperPreset
 import com.nanu.chat.signalpoc.ui.signal.bubble.assignRunPositions
 import com.nanu.chat.signalpoc.ui.signal.bubble.bubbleShape
 import com.nanu.chat.signalpoc.ui.signal.emoji.EmojiKeyboard
-import com.nanu.chat.signalpoc.ui.signal.emoji.EmojiRecents
 import com.nanu.chat.signalpoc.ui.signal.emoji.EmojiText
 import com.nanu.chat.signalpoc.ui.component.rememberWaHaptics
 import com.nanu.chat.signalpoc.ui.signal.emoji.LiveEmoji
@@ -630,18 +629,6 @@ fun ChatScreen(
             app?.container?.callManager?.startOutgoing(viewModel.peerId, video)
         } else {
             callPermissionLauncher.launch(missing.toTypedArray())
-        }
-    }
-    // Emoji keyboard state: recents persist across launches. The order shown
-    // while the emoji sheet is open is a snapshot, so tapping an emoji never
-    // makes the grid jump under the finger; it rearranges only once the
-    // keyboard closes.
-    var recents by remember { mutableStateOf(EmojiRecents.load(context)) }
-    var recentsDirty by remember { mutableStateOf(false) }
-    LaunchedEffect(keyboardController.current) {
-        if (keyboardController.current == null && recentsDirty) {
-            recents = EmojiRecents.load(context)
-            recentsDirty = false
         }
     }
     // Sticker "Recents" rail, persisted the same way as emoji recents.
@@ -1338,12 +1325,7 @@ fun ChatScreen(
         keyboardContent = { key ->
             when (key) {
                 ChatKeyboards.Emoji -> EmojiKeyboard(
-                    recents = recents,
-                    onPick = {
-                        draft = draft.insertAtCaret(it)
-                        EmojiRecents.record(context, it)
-                        recentsDirty = true
-                    },
+                    onPick = { draft = draft.insertAtCaret(it) },
                     onBackspace = { draft = draft.deleteBeforeCaret() },
                     onSearchFocusChange = { focused ->
                         if (focused) keyboardController.keepSheetForIme()

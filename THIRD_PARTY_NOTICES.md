@@ -41,7 +41,7 @@ The following files are included in the app resources but their provenance has *
 
 ## Resolved runtime dependencies
 
-The following 143 components were resolved for the production release runtime classpath (`prodReleaseRuntimeClasspath`):
+The following 144 components were resolved for the production release runtime classpath (`prodReleaseRuntimeClasspath`):
 
 | Component | Version | License |
 |-----------|---------|---------|
@@ -87,8 +87,9 @@ The following 143 components were resolved for the production release runtime cl
 | `androidx.customview:customview` | 1.0.0 | Apache-2.0 |
 | `androidx.documentfile:documentfile` | 1.0.0 | Apache-2.0 |
 | `androidx.drawerlayout:drawerlayout` | 1.0.0 | Apache-2.0 |
-| `androidx.emoji2:emoji2-views-helper` | 1.3.0 | Apache-2.0 |
-| `androidx.emoji2:emoji2` | 1.3.0 | Apache-2.0 |
+| `androidx.emoji2:emoji2-emojipicker` | 1.6.0 | Apache-2.0 |
+| `androidx.emoji2:emoji2-views-helper` | 1.6.0 | Apache-2.0 |
+| `androidx.emoji2:emoji2` | 1.6.0 | Apache-2.0 |
 | `androidx.exifinterface:exifinterface` | 1.3.7 | Apache-2.0 |
 | `androidx.fragment:fragment` | 1.3.6 | Apache-2.0 |
 | `androidx.graphics:graphics-path` | 1.0.1 | Apache-2.0 |

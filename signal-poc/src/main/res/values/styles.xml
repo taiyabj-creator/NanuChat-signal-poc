@@ -18,4 +18,23 @@
         <item name="android:windowBackground">#FF0B141A</item>
         <item name="android:windowAnimationStyle">@null</item>
     </style>
+
+    <!-- Theme overlays for the AndroidX EmojiPickerView, which reads classic
+         android: attributes (colorAccent, textColorPrimary, colorButtonNormal)
+         instead of Compose's MaterialTheme. -->
+    <style name="NanuEmojiPickerTheme.Light" parent="Theme.NanuChat">
+        <item name="android:colorAccent">@color/nanu_emoji_picker_light_accent</item>
+        <item name="android:colorControlNormal">@color/nanu_emoji_picker_light_muted</item>
+        <item name="android:colorButtonNormal">@color/nanu_emoji_picker_light_elevated</item>
+        <item name="android:textColorPrimary">@color/nanu_emoji_picker_light_text</item>
+        <item name="android:windowBackground">@color/nanu_emoji_picker_light_surface</item>
+    </style>
+
+    <style name="NanuEmojiPickerTheme.Dark" parent="Theme.NanuChat">
+        <item name="android:colorAccent">@color/nanu_emoji_picker_dark_accent</item>
+        <item name="android:colorControlNormal">@color/nanu_emoji_picker_dark_muted</item>
+        <item name="android:colorButtonNormal">@color/nanu_emoji_picker_dark_elevated</item>
+        <item name="android:textColorPrimary">@color/nanu_emoji_picker_dark_text</item>
+        <item name="android:windowBackground">@color/nanu_emoji_picker_dark_surface</item>
+    </style>
 </resources>

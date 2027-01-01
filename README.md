@@ -15,8 +15,9 @@ repository `NanuChat`.
 ## Features
 
 - **WhatsApp-parity Compose UI** in light and dark themes: custom 56dp chat
-  header with full/short last-seen status, WhatsApp-style bubbles, emoji/GIF/
-  sticker keyboard, in-app camera and media picker, voice recorder, media
+  header with full/short last-seen status, WhatsApp-style bubbles, official
+  AndroidX emoji picker (categories, search, recents, skin tones) alongside
+  GIF/sticker keyboard, in-app camera and media picker, voice recorder, media
   viewer, profile screen, calls tab and Settings. Theme mode is persisted and
   restored; system bars and call UI follow it.
 - **End-to-end encryption** with `org.signal:libsignal-android` (X3DH, Double
@@ -49,7 +50,7 @@ repository `NanuChat`.
 
 ```
 signal-poc/
-  build.gradle                       Flavours, signing, version (current 1.34.0 / 70)
+  build.gradle                       Flavours, signing, version (current 1.35.1 / 72)
   src/main/java/com/nanu/chat/signalpoc/
     AppContainer.kt                  DI, session/theme/prefs wiring
     MainActivity.kt                  Compose host, navigation, lock
@@ -83,7 +84,7 @@ settings are only shown for `primary` and `clone`. For your own self-hosted
 deployment, change `DEFAULT_SERVER_URL` in `signal-poc/build.gradle` (or pass
 `-PnanuServerUrl=` for dev flavours).
 
-The current version is **1.34.0** (`versionCode 70`).
+The current version is **1.35.1** (`versionCode 72`).
 
 ## Prerequisites
 

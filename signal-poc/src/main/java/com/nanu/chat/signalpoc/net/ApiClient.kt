@@ -197,9 +197,6 @@ class ApiClient(private val prefs: SharedPreferences) {
         .writeTimeout(1, TimeUnit.HOURS)
         .build()
 
-    /** Serializes token rotation; see [refresh]. */
-    private val refreshLock = Any()
-
     var baseUrl: String
         get() = prefs.getString(KEY_SERVER, DEFAULT_SERVER) ?: DEFAULT_SERVER
         set(value) {
@@ -1189,6 +1186,14 @@ class ApiClient(private val prefs: SharedPreferences) {
     }
 
     companion object {
+        /**
+         * Serializes token rotation across every [ApiClient] instance in the
+         * process. The foreground app and DailyBackupWorker each construct
+         * their own client over the same SharedPreferences, so an instance
+         * field would let both present the same refresh token concurrently.
+         */
+        private val refreshLock = Any()
+
         const val KEY_SERVER = "server_url"
         const val KEY_ACCESS_TOKEN = "access_token"
         const val KEY_REFRESH_TOKEN = "refresh_token"

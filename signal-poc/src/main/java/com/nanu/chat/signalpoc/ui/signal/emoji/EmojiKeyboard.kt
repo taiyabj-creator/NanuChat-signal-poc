@@ -9,7 +9,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,26 +26,15 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.EmojiEmotions
-import androidx.compose.material.icons.filled.Flag
-import androidx.compose.material.icons.filled.Lightbulb
-import androidx.compose.material.icons.filled.Pets
-import androidx.compose.material.icons.filled.Restaurant
-import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.SportsSoccer
 import androidx.compose.material.icons.filled.StickyNote2
-import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,7 +46,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,7 +57,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -78,14 +64,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.nanu.chat.signalpoc.ui.signal.emoji.EmojiRecents
-import com.nanu.chat.signalpoc.ui.signal.emoji.EmojiTonePrefs
 import com.nanu.chat.signalpoc.ui.signal.emoji.LiveEmojiEffects
 import com.nanu.chat.signalpoc.ui.signal.emoji.LiveEmojiEffect
-import com.nanu.chat.signalpoc.ui.signal.emoji.normalizeEmoji
 import com.nanu.chat.signalpoc.ui.theme.Mint
 import com.nanu.chat.signalpoc.ui.theme.MistMuted
-import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
@@ -343,30 +325,24 @@ fun EmojiImage(
 /** Which panel the segmented control is showing. */
 enum class EmojiTab { Emoji, Gif, Sticker }
 
-/** One swipeable page of the emoji pager. */
-private data class EmojiPage(val key: String, val title: String)
-
 /**
- * Signal's emoji keyboard: search, Emoji/GIF/Sticker segmented control,
- * backspace, category title, 8-column grid and an icon category rail.
+ * NanuChat's emoji keyboard: search, Emoji/GIF/Sticker segmented control and
+ * backspace.
  *
- * Categories live in a horizontal pager so a sideways swipe moves to the
- * neighbouring page, and every page keeps its own scroll position so scrolling
- * one category never moves the others.
- *
- * Long-pressing a tile opens a magnifier: drag left/right to pick a skin-tone
- * variant, release to insert it.
+ * The Emoji tab hosts the official AndroidX EmojiPickerView (categories,
+ * recently used emojis, skin-tone popup and sticky tones). While a search
+ * query is active, a catalog-backed results grid covers the picker because
+ * EmojiPickerView does not expose a filter API. The GIF and sticker panels are
+ * unchanged.
  *
  * Put this inside a KeyboardSheetScaffold slot (see KeyboardSheetController.kt)
  * so it shares the IME height and hand-off behavior.
  *
- * @param recents most-recent-first emoji strings, persisted by the caller.
  * @param onPick invoked with the emoji string to insert.
  * @param onBackspace deletes the character before the caret in the composer.
  */
 @Composable
 fun EmojiKeyboard(
-  recents: List<String>,
   onPick: (String) -> Unit,
   onBackspace: () -> Unit,
   onSearchFocusChange: (Boolean) -> Unit = {},
@@ -384,22 +360,6 @@ fun EmojiKeyboard(
   val context = LocalContext.current
   val catalog = remember(context) { EmojiCatalog.load(context) }
   val sheets = remember(context) { EmojiSpriteSheets(context) }
-  val scope = rememberCoroutineScope()
-
-  val recentCells = remember(recents, catalog) {
-    // Recents can hold a skin-toned form; resolve it back to its base tile so
-    // the entry survives, and draw the toned glyph on top.
-    // Also normalize (strip variation selector) so recents with FE0F match catalog.
-    val index = catalog.all
-      .flatMap { cell -> cell.variants.map { variant -> normalizeEmoji(variant) to cell } }
-      .toMap()
-    val seen = mutableSetOf<String>()
-    recents.mapNotNull { raw ->
-      val cell = index[normalizeEmoji(raw)] ?: return@mapNotNull null
-      val key = "${cell.sprite}/${cell.row}/${cell.column}"
-      if (seen.add(key)) cell else null
-    }
-  }
 
   var tab by remember { mutableStateOf(EmojiTab.Emoji) }
   var searchActive by remember { mutableStateOf(false) }
@@ -429,33 +389,27 @@ fun EmojiKeyboard(
     EmojiTab.Sticker -> "Search stickers"
   }
 
-  val pages = remember(recentCells.isNotEmpty()) {
-    buildList {
-      if (recentCells.isNotEmpty()) add(EmojiPage(RecentsKey, "Recents"))
-      SignalEmojiCategories.forEach { add(EmojiPage(it.key, it.title)) }
-    }
-  }
-  val pagerState = rememberPagerState(pageCount = { pages.size })
-  val currentPage = pages.getOrNull(pagerState.currentPage) ?: pages.first()
+  val searchGridState = remember { LazyGridState() }
 
-  // Every category owns its grid state, so switching pages never inherits the
-  // previous page's offset.
-  val gridStates = remember { mutableMapOf<String, LazyGridState>() }
-
-  // Long-press magnifier: which tile, and which of its variants is selected.
+  // Long-press magnifier for search results: which tile, and which variant is
+  // selected. The picker handles its own skin-tone popup and sticky tones.
   var toneCell by remember { mutableStateOf<EmojiCell?>(null) }
   var toneIndex by remember { mutableIntStateOf(0) }
-  // Last tone per emoji, so a plain tap keeps using the tone already chosen.
   var toneChoices by remember { mutableStateOf(EmojiTonePrefs.load(context)) }
 
+  val recordAndPick: (String) -> Unit = { emoji ->
+    EmojiRecents.record(context, emoji)
+    onPick(emoji)
+  }
+
   val pickEmoji: (EmojiCell, String) -> Unit = { cell, variant ->
-    onPick(variant)
+    recordAndPick(variant)
     toneChoices = EmojiTonePrefs.record(context, cell.text, variant)
   }
 
   val tapEmoji: (EmojiCell) -> Unit = { cell ->
     val chosen = toneChoices[cell.text]?.takeIf { it in cell.variants } ?: cell.text
-    onPick(chosen)
+    recordAndPick(chosen)
   }
 
   val startTone: (EmojiCell) -> Unit = { cell ->
@@ -483,7 +437,11 @@ fun EmojiKeyboard(
     if (searching) catalog.search(query) else emptyList()
   }
 
-  Column(modifier = modifier.fillMaxWidth()) {
+  Column(
+    modifier = modifier
+      .fillMaxWidth()
+      .background(MaterialTheme.colorScheme.surface)
+  ) {
     EmojiToolbar(
       searchActive = searchActive,
       hint = searchHint,
@@ -534,44 +492,35 @@ fun EmojiKeyboard(
           favoritesOnly = stickerFavoritesOnly,
           onRemove = onRemoveSticker
         )
-        searching -> {
-          if (searchCells.isEmpty()) {
-            EmptyPanel("No emoji found")
-          } else {
-            EmojiGrid(
-              cells = searchCells,
-              state = remember(gridStates) {
-                gridStates.getOrPut("__search__") { LazyGridState() }
-              },
-              sheets = sheets,
-              onPick = tapEmoji,
-              onToneStart = startTone,
-              onToneMove = moveTone,
-              onToneEnd = endTone,
-              variantText = { cell -> toneChoices[cell.text] }
-            )
-          }
-        }
-        else -> HorizontalPager(
-          state = pagerState,
-          modifier = Modifier
-            .fillMaxWidth()
-            .fillMaxHeight(),
-          key = { pages[it].key }
-        ) { pageIndex ->
-          val page = pages[pageIndex]
-          EmojiGrid(
-            cells = if (page.key == RecentsKey) recentCells else catalog.cellsFor(page.key),
-            state = remember(page.key) {
-              gridStates.getOrPut(page.key) { LazyGridState() }
-            },
-            sheets = sheets,
-            onPick = tapEmoji,
-            onToneStart = startTone,
-            onToneMove = moveTone,
-            onToneEnd = endTone,
-            variantText = { cell -> toneChoices[cell.text] }
+        else -> {
+          // The official picker stays composed beneath the search grid so
+          // closing search keeps the user's category scroll position.
+          AndroidXEmojiPicker(
+            onPick = onPick,
+            modifier = Modifier.fillMaxSize()
           )
+          if (searching) {
+            Box(
+              modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.surface)
+            ) {
+              if (searchCells.isEmpty()) {
+                EmptyPanel("No emoji found")
+              } else {
+                EmojiGrid(
+                  cells = searchCells,
+                  state = searchGridState,
+                  sheets = sheets,
+                  onPick = tapEmoji,
+                  onToneStart = startTone,
+                  onToneMove = moveTone,
+                  onToneEnd = endTone,
+                  variantText = { cell -> toneChoices[cell.text] }
+                )
+              }
+            }
+          }
         }
       }
 
@@ -589,21 +538,11 @@ fun EmojiKeyboard(
       }
     }
 
-    // WhatsApp swaps the bottom strip per tab: emoji category rail for emoji,
+    // WhatsApp swaps the bottom strip per tab: the official picker owns its
+    // category header, so only the backspace key remains below the emoji grid;
     // sticker packs for stickers, and nothing at all for GIFs.
     when (tab) {
-      EmojiTab.Emoji -> CategoryRail(
-        selected = if (!searching) currentPage.key else null,
-        pages = pages,
-        onSelect = { key ->
-          tab = EmojiTab.Emoji
-          searchActive = false
-          query = ""
-          val target = pages.indexOfFirst { it.key == key }
-          if (target >= 0) scope.launch { pagerState.animateScrollToPage(target) }
-        },
-        onBackspace = onBackspace
-      )
+      EmojiTab.Emoji -> EmojiBackspaceBar(onBackspace = onBackspace)
       EmojiTab.Sticker -> StickerPackRail(
         stickers = stickers,
         importing = stickersImporting,
@@ -954,50 +893,17 @@ private fun EmojiTapTarget(
   }
 }
 
-/** WhatsApp's bottom rail: a scrollable category strip plus a fixed backspace. */
+/** Bottom strip under the emoji grid with WhatsApp's fixed backspace key. */
 @Composable
-private fun CategoryRail(
-  selected: String?,
-  pages: List<EmojiPage>,
-  onSelect: (String) -> Unit,
-  onBackspace: () -> Unit
-) {
+private fun EmojiBackspaceBar(onBackspace: () -> Unit) {
   Row(
     modifier = Modifier
       .fillMaxWidth()
       .height(48.dp)
       .background(MaterialTheme.colorScheme.surface),
+    horizontalArrangement = Arrangement.End,
     verticalAlignment = Alignment.CenterVertically
   ) {
-    Row(
-      modifier = Modifier
-        .weight(1f)
-        .fillMaxHeight()
-        .horizontalScroll(rememberScrollState())
-        .padding(horizontal = 2.dp),
-      horizontalArrangement = Arrangement.spacedBy(0.dp),
-      verticalAlignment = Alignment.CenterVertically
-    ) {
-      pages.forEach { page ->
-        val active = page.key == selected
-        Box(
-          modifier = Modifier
-            .size(34.dp)
-            .clip(CircleShape)
-            .background(if (active) Mint.copy(alpha = 0.14f) else Color.Transparent)
-            .clickable { onSelect(page.key) },
-          contentAlignment = Alignment.Center
-        ) {
-          Icon(
-            imageVector = categoryIcon(page.key),
-            contentDescription = page.title,
-            tint = if (active) Mint else MistMuted,
-            modifier = Modifier.size(19.dp)
-          )
-        }
-      }
-    }
-
     // WhatsApp keeps the delete key visible at the right edge of the rail.
     IconButton(onClick = onBackspace, modifier = Modifier.size(48.dp)) {
       Icon(
@@ -1008,17 +914,4 @@ private fun CategoryRail(
       )
     }
   }
-}
-
-private fun categoryIcon(key: String): ImageVector = when (key) {
-  RecentsKey -> Icons.Filled.Schedule
-  "People" -> Icons.Filled.EmojiEmotions
-  "Nature" -> Icons.Filled.Pets
-  "Foods" -> Icons.Filled.Restaurant
-  "Activity" -> Icons.Filled.SportsSoccer
-  "Places" -> Icons.Filled.DirectionsCar
-  "Objects" -> Icons.Filled.Lightbulb
-  "Symbols" -> Icons.Filled.Tag
-  "Flags" -> Icons.Filled.Flag
-  else -> Icons.Filled.EmojiEmotions
 }

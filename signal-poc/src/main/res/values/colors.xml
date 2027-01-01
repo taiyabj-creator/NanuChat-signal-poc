@@ -1,0 +1,16 @@
+<resources>
+    <!-- AndroidX EmojiPickerView is a classic View; these colours mirror the
+         NanuChat light/dark Material palettes so its header, body text and
+         skin-tone popup blend into the Compose emoji sheet. -->
+    <color name="nanu_emoji_picker_light_surface">#FFFFFFFF</color>
+    <color name="nanu_emoji_picker_light_elevated">#FFF0F2F5</color>
+    <color name="nanu_emoji_picker_light_text">#FF111B21</color>
+    <color name="nanu_emoji_picker_light_muted">#FF667781</color>
+    <color name="nanu_emoji_picker_light_accent">#FF128C7E</color>
+
+    <color name="nanu_emoji_picker_dark_surface">#FF0A1014</color>
+    <color name="nanu_emoji_picker_dark_elevated">#FF20272B</color>
+    <color name="nanu_emoji_picker_dark_text">#FFF7F8FA</color>
+    <color name="nanu_emoji_picker_dark_muted">#FF8D9599</color>
+    <color name="nanu_emoji_picker_dark_accent">#FF21C063</color>
+</resources>
