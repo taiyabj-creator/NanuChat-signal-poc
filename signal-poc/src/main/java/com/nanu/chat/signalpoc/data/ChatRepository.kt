@@ -8,6 +8,7 @@ import com.nanu.chat.signalpoc.net.HistoryEnvelope
 import com.nanu.chat.signalpoc.net.OutgoingEnvelope
 import com.nanu.chat.signalpoc.net.Peer
 import com.nanu.chat.signalpoc.net.WsClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,12 +58,19 @@ class ChatRepository(private val container: AppContainer) {
     private enum class StoreOutcome { STORED, SKIPPED, DECRYPT_FAILED }
 
     /**
-     * Message IDs whose envelope for this installation failed to decrypt and
-     * need fresh history envelopes from a sibling. Guarded by [repairLock].
+     * Crash-safe queue of message IDs whose envelope for this installation
+     * failed to decrypt and need fresh history envelopes from a sibling.
+     * Persisted in private SharedPreferences so process death cannot lose a
+     * pending repair. An ID is only removed after the server accepted the
+     * invalidation batch.
      */
-    private val repairLock = Any()
-    private val pendingRepairIds = linkedSetOf<Long>()
-    private var repairFlushJob: Job? = null
+    private val repairQueue = EnvelopeRepairQueue(
+        storage = container.envelopeRepairStorage(),
+        batchSize = ENVELOPE_REPAIR_BATCH
+    )
+    private val repairFlushLock = Any()
+    private var repairFlushRunning = false
+    private var repairFlushRequested = false
 
     @Volatile
     private var retryJob: Job? = null
@@ -241,10 +249,11 @@ class ChatRepository(private val container: AppContainer) {
                 // Ask linked devices to backfill history for this installation
                 // and backfill any newly linked sibling from our local cache.
                 launch { requestHistorySyncAndBackfill() }
-                // Retry any undecryptable-envelope reports that failed earlier.
+                // Retry any undecryptable-envelope reports persisted before
+                // process death or a failed network request.
                 launch {
-                    if (synchronized(repairLock) { pendingRepairIds.isNotEmpty() }) {
-                        flushEnvelopeRepairs()
+                    if (!repairQueue.isEmpty()) {
+                        scheduleEnvelopeRepairFlush(immediate = true)
                     }
                 }
                 // New messages first: usually one small page from the local
@@ -252,9 +261,13 @@ class ChatRepository(private val container: AppContainer) {
                 sync()
                 // Then repair delivery/read state that changed while offline.
                 syncDeliveryStatus()
-                // Finally pull any history envelopes another own device
-                // backfilled for this installation.
+                // Pull any history envelopes another own device backfilled for
+                // this installation.
                 syncHistory()
+                // Finally walk older pages to recover historic messages that
+                // were skipped before they could be decrypted. The persisted
+                // cursor resumes partial passes without rescanning from 0.
+                syncHistoricEnvelopes()
             } finally {
                 catchUpRunning = false
                 lastCatchUpFinishedAt = System.currentTimeMillis()
@@ -341,11 +354,8 @@ class ChatRepository(private val container: AppContainer) {
                     val ownDeviceId = container.deviceId()
                     for (identity in identities) {
                         if (identity.deviceId == ownDeviceId || identity.signalDeviceId <= 0) continue
-                        if (signal.hasSession(selfId, identity.signalDeviceId) &&
-                            !signal.identityMatches(selfId, identity.signalDeviceId, identity.identityKey)
-                        ) {
-                            Log.i(TAG, "own device ${identity.signalDeviceId} identity changed; dropping stale session")
-                            signal.resetSession(selfId, identity.signalDeviceId)
+                        if (signal.reconcilePeerIdentity(selfId, identity.signalDeviceId, identity.identityKey)) {
+                            Log.i(TAG, "own device ${identity.signalDeviceId} identity changed; re-pinned and dropped stale session")
                         }
                     }
                 }
@@ -360,12 +370,40 @@ class ChatRepository(private val container: AppContainer) {
             identityCheckedAt[peer.id] = now
 
             for (identity in identities) {
-                if (signal.hasSession(peer.id, identity.signalDeviceId) &&
-                    !signal.identityMatches(peer.id, identity.signalDeviceId, identity.identityKey)
-                ) {
-                    Log.i(TAG, "peer ${peer.id} device ${identity.signalDeviceId} identity changed; dropping stale session")
-                    signal.resetSession(peer.id, identity.signalDeviceId)
+                if (identity.signalDeviceId <= 0) continue
+                if (signal.reconcilePeerIdentity(peer.id, identity.signalDeviceId, identity.identityKey)) {
+                    Log.i(TAG, "peer ${peer.id} device ${identity.signalDeviceId} identity changed; re-pinned and dropped stale session")
                 }
+            }
+        }
+    }
+
+    /**
+     * Re-reads the authenticated server identity directory for [peerId] after
+     * libsignal rejected a changed key, explicitly re-pins legitimate changes
+     * (peer reinstall / sibling re-link) and retries the recent delivery sweep.
+     */
+    private fun scheduleIdentityRefresh(peerId: Long) {
+        if (peerId <= 0L) return
+        scope.launch {
+            val identities = runCatching { api.fetchIdentities(peerId) }.getOrNull() ?: return@launch
+            identityCheckedAt[peerId] = System.currentTimeMillis()
+            var changed = false
+            val ownDeviceId = container.deviceId()
+            for (identity in identities) {
+                if (identity.signalDeviceId <= 0) continue
+                if (peerId == container.userId() && identity.deviceId == ownDeviceId) continue
+                if (signal.reconcilePeerIdentity(peerId, identity.signalDeviceId, identity.identityKey)) {
+                    changed = true
+                    Log.i(TAG, "reconciled changed identity for $peerId/${identity.signalDeviceId}")
+                }
+            }
+            if (changed) {
+                // Re-run the recent sweep and a historic pass so messages that
+                // failed under the old pinned identity are retried now.
+                container.setHistoricSweepCompletedAt(0L)
+                runCatching { syncDeliveryStatus() }
+                runCatching { syncHistoricEnvelopes() }
             }
         }
     }
@@ -476,6 +514,7 @@ class ChatRepository(private val container: AppContainer) {
     private fun syncInternal() {
         // Start from whichever is further ahead: the newest stored row, or the
         // persisted cursor that also accounts for messages we had to skip.
+        val selfId = container.userId()
         var after = maxOf(dao.maxServerId() ?: 0L, container.syncCursor())
 
         while (true) {
@@ -490,21 +529,31 @@ class ChatRepository(private val container: AppContainer) {
             var latest = after
             val ackableIds = mutableListOf<Long>()
             page.messages.forEach { dto ->
-                val stored = storeRemote(
-                    dto.id, dto.senderId, dto.recipientId, dto.ciphertext,
-                    dto.clientMessageId, dto.timestamp, dto.deliveredAt, dto.readAt,
-                    dto.replyToId, dto.deletedAt, dto.attachmentId, dto.reactions,
-                    authoritativeReactions = true,
-                    pinned = dto.pinned,
-                    pinnedAt = dto.pinnedAt,
-                    authoritativePins = true,
-                    senderSignalDeviceId = dto.senderSignalDeviceId,
-                    isHistory = dto.isHistory
-                )
+                // An own-account message with no envelope for this installation
+                // only carries the peer's base ciphertext. Do not try to
+                // decrypt it as ourselves or queue an endless repair; a sibling
+                // backfills it when this device links.
+                val ownCopyWithoutEnvelope = dto.senderId == selfId && !dto.hasEnvelope &&
+                    !dto.isHistory && !dao.existsByServerId(dto.id)
+                val stored = if (ownCopyWithoutEnvelope) {
+                    StoreOutcome.SKIPPED
+                } else {
+                    storeRemote(
+                        dto.id, dto.senderId, dto.recipientId, dto.ciphertext,
+                        dto.clientMessageId, dto.timestamp, dto.deliveredAt, dto.readAt,
+                        dto.replyToId, dto.deletedAt, dto.attachmentId, dto.reactions,
+                        authoritativeReactions = true,
+                        pinned = dto.pinned,
+                        pinnedAt = dto.pinnedAt,
+                        authoritativePins = true,
+                        senderSignalDeviceId = dto.senderSignalDeviceId,
+                        isHistory = dto.isHistory
+                    )
+                }
                 // Only ACK messages addressed to us that are now genuinely
                 // persisted locally, and only if the server has not already
                 // recorded delivery. Backfilled history is already read.
-                if (stored == StoreOutcome.STORED && dto.senderId != container.userId() &&
+                if (stored == StoreOutcome.STORED && dto.senderId != selfId &&
                     dto.deliveredAt == null && !dto.isHistory
                 ) {
                     ackableIds.add(dto.id)
@@ -628,6 +677,89 @@ class ChatRepository(private val container: AppContainer) {
     }
 
     /**
+     * Walks older server pages with a persisted cursor and retries the
+     * decrypt-and-store path for messages that are still missing locally.
+     * Delivery/status sweeps only cover the newest page, so a message that
+     * failed decryption outside that window used to stay invisible forever.
+     * Cursor is reset to 0 once the end is reached; a cooldown prevents a full
+     * rescan on every resume. Bounded pages per pass avoid blocking catch-up.
+     */
+    private suspend fun syncHistoricEnvelopes() {
+        syncMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val selfId = container.userId()
+                if (!HistoricSweepPolicy.shouldRun(
+                        cursor = container.historicSweepCursor(),
+                        lastCompletedAt = container.historicSweepCompletedAt(),
+                        now = System.currentTimeMillis(),
+                        cooldownMs = HISTORIC_SWEEP_COOLDOWN_MS
+                    )
+                ) {
+                    return@withContext
+                }
+                var after = container.historicSweepCursor()
+                var pages = 0
+                while (pages < MAX_HISTORIC_SWEEP_PAGES) {
+                    pages++
+                    val page = try {
+                        api.listMessages(after, PAGE_SIZE)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "historic sweep failed after $after", e)
+                        return@withContext
+                    }
+                    if (page.messages.isEmpty()) {
+                        container.setHistoricSweepCursor(0L)
+                        container.setHistoricSweepCompletedAt(System.currentTimeMillis())
+                        return@withContext
+                    }
+                    val previous = after
+                    val ackableIds = mutableListOf<Long>()
+                    for (dto in page.messages) {
+                        if (!HistoricSweepPolicy.needsRecoveryAttempt(
+                                deletedAt = dto.deletedAt,
+                                senderId = dto.senderId,
+                                userId = selfId,
+                                hasEnvelope = dto.hasEnvelope,
+                                existsLocally = dao.existsByServerId(dto.id)
+                            )
+                        ) {
+                            continue
+                        }
+                        val stored = storeRemote(
+                            dto.id, dto.senderId, dto.recipientId, dto.ciphertext,
+                            dto.clientMessageId, dto.timestamp, dto.deliveredAt, dto.readAt,
+                            dto.replyToId, dto.deletedAt, dto.attachmentId, dto.reactions,
+                            authoritativeReactions = true,
+                            pinned = dto.pinned,
+                            pinnedAt = dto.pinnedAt,
+                            authoritativePins = true,
+                            senderSignalDeviceId = dto.senderSignalDeviceId,
+                            isHistory = dto.isHistory
+                        )
+                        if (stored == StoreOutcome.STORED && dto.senderId != selfId &&
+                            dto.deliveredAt == null && !dto.isHistory
+                        ) {
+                            ackableIds.add(dto.id)
+                        }
+                    }
+                    if (ackableIds.isNotEmpty()) sendDeliveryAcks(ackableIds)
+                    val next = HistoricSweepPolicy.nextCursor(after, page.messages.map { it.id })
+                    if (next > after) {
+                        after = next
+                        container.setHistoricSweepCursor(after)
+                    }
+                    if (!page.hasMore) {
+                        container.setHistoricSweepCursor(0L)
+                        container.setHistoricSweepCompletedAt(System.currentTimeMillis())
+                        return@withContext
+                    }
+                    if (after <= previous) return@withContext
+                }
+            }
+        }
+    }
+
+    /**
      * Asks the account's other linked devices to backfill history for this
      * installation, then backfills any sibling that lacks envelopes from our
      * local plaintext cache.
@@ -686,39 +818,44 @@ class ChatRepository(private val container: AppContainer) {
     ) = withContext(Dispatchers.IO) {
         backfillMutex.withLock {
             val selfId = container.userId()
-            val ids = messageIds.distinct().filter { it > 0L }.take(ENVELOPE_REPAIR_BATCH)
+            val ids = messageIds.distinct().filter { it > 0L }
             if (ids.isEmpty()) return@withLock
             signal.resetSession(selfId, targetSignalDeviceId)
-            val rows = try {
-                dao.findByServerIds(ids)
-            } catch (e: Exception) {
-                Log.w(TAG, "history repair row lookup failed", e)
-                return@withLock
-            }
-            val byId = rows.asSequence()
-                .filter {
-                    it.serverId != null && it.body.isNotEmpty() &&
-                        !it.deletedForEveryone && !it.deletedLocally
-                }
-                .associateBy { it.serverId!! }
-            val envelopes = ArrayList<HistoryEnvelope>()
-            for (id in ids) {
-                val row = byId[id] ?: continue
-                val ciphertext = try {
-                    signal.encryptForDevice(selfId, targetDeviceId, targetSignalDeviceId, row.body, api)
+            // Server caps one upload at ENVELOPE_REPAIR_BATCH envelopes, so
+            // chunk larger repair requests instead of dropping the remainder.
+            for (chunk in ids.chunked(ENVELOPE_REPAIR_BATCH)) {
+                val rows = try {
+                    dao.findByServerIds(chunk)
                 } catch (e: Exception) {
-                    Log.w(TAG, "history repair encrypt failed for message $id", e)
-                    null
+                    Log.w(TAG, "history repair row lookup failed", e)
+                    return@withLock
                 }
-                if (ciphertext != null) {
-                    envelopes.add(HistoryEnvelope(id, B64.encode(ciphertext)))
+                val byId = rows.asSequence()
+                    .filter {
+                        it.serverId != null && it.body.isNotEmpty() &&
+                            !it.deletedForEveryone && !it.deletedLocally
+                    }
+                    .associateBy { it.serverId!! }
+                val envelopes = ArrayList<HistoryEnvelope>()
+                for (id in chunk) {
+                    val row = byId[id] ?: continue
+                    val ciphertext = try {
+                        signal.encryptForDevice(selfId, targetDeviceId, targetSignalDeviceId, row.body, api)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "history repair encrypt failed for message $id", e)
+                        null
+                    }
+                    if (ciphertext != null) {
+                        envelopes.add(HistoryEnvelope(id, B64.encode(ciphertext)))
+                    }
                 }
-            }
-            if (envelopes.isEmpty()) return@withLock
-            try {
-                api.uploadHistory(targetDeviceId, envelopes)
-            } catch (e: Exception) {
-                Log.w(TAG, "history repair upload failed for $targetDeviceId", e)
+                if (envelopes.isEmpty()) continue
+                try {
+                    api.uploadHistory(targetDeviceId, envelopes)
+                } catch (e: Exception) {
+                    Log.w(TAG, "history repair upload failed for $targetDeviceId", e)
+                    return@withLock
+                }
             }
         }
     }
@@ -755,22 +892,32 @@ class ChatRepository(private val container: AppContainer) {
                     return@withLock
                 }
                 if (page.messageIds.isEmpty()) break
-                val maxId = page.messageIds.maxOrNull() ?: break
                 val rows = try {
                     dao.findByServerIds(page.messageIds)
                 } catch (e: Exception) {
                     Log.w(TAG, "history row lookup failed", e)
-                    emptyList()
+                    return@withLock
                 }
-                val byId = rows.asSequence()
-                    .filter {
-                        it.serverId != null && it.body.isNotEmpty() &&
-                            !it.deletedForEveryone && !it.deletedLocally
-                    }
-                    .associateBy { it.serverId!! }
+                val rowsById = rows.mapNotNull { row ->
+                    row.serverId?.let { it to row }
+                }.toMap()
+                val handledIds = mutableSetOf<Long>()
+                val skippableIds = mutableSetOf<Long>()
                 val envelopes = ArrayList<HistoryEnvelope>()
                 for (id in page.messageIds) {
-                    val row = byId[id] ?: continue
+                    val row = rowsById[id]
+                    if (row == null) {
+                        // The message has not reached this installation's local
+                        // cache yet. The cursor policy stops before it so a
+                        // later pass retries instead of skipping it forever.
+                        continue
+                    }
+                    val usable = row.body.isNotEmpty() &&
+                        !row.deletedForEveryone && !row.deletedLocally
+                    if (!usable) {
+                        skippableIds.add(id)
+                        continue
+                    }
                     val ciphertext = try {
                         signal.encryptForDevice(
                             selfId, targetDeviceId, targetSignalDeviceId, row.body, api
@@ -781,6 +928,7 @@ class ChatRepository(private val container: AppContainer) {
                     }
                     if (ciphertext != null) {
                         envelopes.add(HistoryEnvelope(id, B64.encode(ciphertext)))
+                        handledIds.add(id)
                     }
                 }
                 if (envelopes.isNotEmpty()) {
@@ -791,10 +939,18 @@ class ChatRepository(private val container: AppContainer) {
                         return@withLock
                     }
                 }
-                if (maxId > cursor) {
-                    cursor = maxId
+                val decision = BackfillCursorPolicy.decide(
+                    cursor = cursor,
+                    pageIds = page.messageIds,
+                    handledIds = handledIds,
+                    skippableIds = skippableIds
+                )
+                if (decision.newCursor != null) {
+                    cursor = decision.newCursor
                     container.setHistoryBackfillCursor(targetDeviceId, cursor)
                 }
+                if (decision.stopPage) break
+                if (decision.newCursor == null) break
                 if (!page.hasMore) break
             }
         }
@@ -808,40 +964,78 @@ class ChatRepository(private val container: AppContainer) {
      */
     private fun queueEnvelopeRepair(serverId: Long) {
         if (serverId <= 0L) return
-        synchronized(repairLock) { pendingRepairIds.add(serverId) }
+        repairQueue.add(serverId)
         scheduleEnvelopeRepairFlush()
     }
 
-    private fun scheduleEnvelopeRepairFlush() {
-        if (repairFlushJob?.isActive == true) return
-        repairFlushJob = scope.launch {
-            // Coalesce the burst of failures from one sync page into one call.
-            delay(ENVELOPE_REPAIR_DEBOUNCE_MS)
-            flushEnvelopeRepairs()
+    /**
+     * Runs one repair-drain worker. The queue is persisted, so this worker can
+     * safely span batches: every batch is acknowledged only after the server
+     * accepted it, a failed batch is retried with backoff, and IDs queued while
+     * the worker is running are drained before it exits.
+     */
+    private fun scheduleEnvelopeRepairFlush(immediate: Boolean = false) {
+        synchronized(repairFlushLock) {
+            repairFlushRequested = true
+            if (repairFlushRunning) return
+            repairFlushRunning = true
+            scope.launch { runEnvelopeRepairLoop(immediate) }
+        }
+    }
+
+    private suspend fun runEnvelopeRepairLoop(initialImmediate: Boolean) {
+        var waitMs = if (initialImmediate) 0L else ENVELOPE_REPAIR_DEBOUNCE_MS
+        var backoffMs = ENVELOPE_REPAIR_RETRY_MS
+        try {
+            while (true) {
+                if (waitMs > 0L) delay(waitMs)
+                synchronized(repairFlushLock) { repairFlushRequested = false }
+                val ok = flushEnvelopeRepairs()
+                if (ok) backoffMs = ENVELOPE_REPAIR_RETRY_MS
+                val idle = synchronized(repairFlushLock) {
+                    if (!repairFlushRequested && repairQueue.isEmpty()) {
+                        repairFlushRunning = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (idle) return
+                if (!ok) {
+                    waitMs = backoffMs
+                    backoffMs = minOf(backoffMs * 2, ENVELOPE_REPAIR_MAX_RETRY_MS)
+                } else {
+                    waitMs = 0L
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            synchronized(repairFlushLock) { repairFlushRunning = false }
+            throw cancelled
+        } catch (e: Exception) {
+            Log.w(TAG, "envelope repair worker stopped unexpectedly", e)
+            synchronized(repairFlushLock) { repairFlushRunning = false }
         }
     }
 
     /** Reports queued undecryptable envelopes and asks siblings to re-upload. */
-    private suspend fun flushEnvelopeRepairs() {
-        val ids = synchronized(repairLock) {
-            if (pendingRepairIds.isEmpty()) return
-            val batch = pendingRepairIds.take(ENVELOPE_REPAIR_BATCH).toList()
-            pendingRepairIds.removeAll(batch.toSet())
-            batch
-        }
-        try {
-            val invalidated = withContext(Dispatchers.IO) { api.invalidateHistoryEnvelopes(ids) }
-            // The server notifies the account's other installations with the
-            // message IDs so they re-encrypt fresh history envelopes; their
-            // upload triggers history_synced and our syncHistory picks them up.
-            Log.i(TAG, "reported ${ids.size} undecryptable envelopes (invalidated $invalidated)")
-        } catch (e: Exception) {
-            Log.w(TAG, "envelope repair request failed for $ids", e)
-            // Retry on the next catch-up instead of dropping the repair.
-            synchronized(repairLock) { pendingRepairIds.addAll(ids) }
-        }
-        val more = synchronized(repairLock) { pendingRepairIds.isNotEmpty() }
-        if (more) scheduleEnvelopeRepairFlush()
+    private suspend fun flushEnvelopeRepairs(): Boolean {
+        val flusher = EnvelopeRepairFlusher(
+            queue = repairQueue,
+            invalidate = { ids ->
+                val invalidated = withContext(Dispatchers.IO) {
+                    api.invalidateHistoryEnvelopes(ids)
+                }
+                // The server notifies the account's other installations with
+                // the message IDs so they re-encrypt fresh history envelopes;
+                // their upload triggers history_synced and our syncHistory
+                // picks them up.
+                Log.i(TAG, "reported ${ids.size} undecryptable envelopes (invalidated $invalidated)")
+            },
+            onFailure = { ids, e ->
+                Log.w(TAG, "envelope repair request failed for $ids", e)
+            }
+        )
+        return flusher.flushAll()
     }
 
     /**
@@ -2058,6 +2252,9 @@ class ChatRepository(private val container: AppContainer) {
                 override fun onOpen() {
                     _connected.value = true
                     startHeartbeat()
+                    if (!repairQueue.isEmpty()) {
+                        scheduleEnvelopeRepairFlush(immediate = true)
+                    }
                     // A reconnect may have missed pushes while the process was
                     // frozen; catch up over REST before trusting the socket.
                     if (hasConnectedOnce) {
@@ -2069,6 +2266,7 @@ class ChatRepository(private val container: AppContainer) {
                             syncDeliveryStatus()
                             sync()
                             syncHistory(force = true)
+                            syncHistoricEnvelopes()
                         }
                     }
                     hasConnectedOnce = true
@@ -2558,6 +2756,15 @@ class ChatRepository(private val container: AppContainer) {
             signal.resetSession(decryptName, senderSignalDeviceId)
             failed = true
             null
+        } catch (e: org.signal.libsignal.protocol.UntrustedIdentityException) {
+            // A legitimate reinstall/re-link changed the pinned identity key.
+            // Refresh the authenticated server directory explicitly; until it
+            // lands the envelope stays queued for repair.
+            Log.w(TAG, "identity changed for $decryptName/$senderSignalDeviceId; reconciling server identity")
+            signal.resetSession(decryptName, senderSignalDeviceId)
+            scheduleIdentityRefresh(decryptName)
+            failed = true
+            null
         } catch (e: Exception) {
             // Stale/desynced session: drop it so the next PreKey from this
             // device (or a repair re-upload) establishes a clean session.
@@ -2618,6 +2825,18 @@ class ChatRepository(private val container: AppContainer) {
 
         /** Server caps one invalidation batch at 200 message IDs. */
         private const val ENVELOPE_REPAIR_BATCH = 200
+
+        /** First retry delay after a failed envelope-repair request. */
+        private const val ENVELOPE_REPAIR_RETRY_MS = 5_000L
+
+        /** Upper bound for exponential backoff of failed repair batches. */
+        private const val ENVELOPE_REPAIR_MAX_RETRY_MS = 120_000L
+
+        /** Gap before rescanning all history once a full historic pass finishes. */
+        private const val HISTORIC_SWEEP_COOLDOWN_MS = 30 * 60 * 1000L
+
+        /** Pages (100 messages each) processed per historic sweep invocation. */
+        private const val MAX_HISTORIC_SWEEP_PAGES = 10
 
         /**
          * How many recent messages the delivery-status sweep re-reads. Small

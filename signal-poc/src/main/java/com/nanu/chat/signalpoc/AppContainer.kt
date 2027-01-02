@@ -13,8 +13,10 @@ import com.nanu.chat.signalpoc.data.AvatarStore
 import com.nanu.chat.signalpoc.data.ChatDatabase
 import com.nanu.chat.signalpoc.data.ChatDatabaseFactory
 import com.nanu.chat.signalpoc.data.ChatRepository
+import com.nanu.chat.signalpoc.data.EnvelopeRepairStorage
 import com.nanu.chat.signalpoc.data.MediaAutoDownload
 import com.nanu.chat.signalpoc.data.ReceivedMedia
+import com.nanu.chat.signalpoc.data.SharedPrefsEnvelopeRepairStorage
 import com.nanu.chat.signalpoc.data.StickerStore
 import com.nanu.chat.signalpoc.net.ApiClient
 import com.nanu.chat.signalpoc.net.Me
@@ -750,6 +752,24 @@ class AppContainer(context: Context) {
         prefs.edit().putLong(KEY_HISTORY_SWEPT_AT, timestamp).apply()
     }
 
+    /** Durable storage for undecryptable-envelope message IDs. */
+    fun envelopeRepairStorage(): EnvelopeRepairStorage =
+        SharedPrefsEnvelopeRepairStorage(prefs, KEY_ENVELOPE_REPAIR_IDS)
+
+    /** Persisted cursor for the paged historic-envelope recovery sweep. */
+    fun historicSweepCursor(): Long = prefs.getLong(KEY_HISTORIC_SWEEP_CURSOR, 0L)
+
+    fun setHistoricSweepCursor(serverId: Long) {
+        prefs.edit().putLong(KEY_HISTORIC_SWEEP_CURSOR, serverId).apply()
+    }
+
+    /** When the last full historic sweep reached the end of the account history. */
+    fun historicSweepCompletedAt(): Long = prefs.getLong(KEY_HISTORIC_SWEEP_COMPLETED_AT, 0L)
+
+    fun setHistoricSweepCompletedAt(timestamp: Long) {
+        prefs.edit().putLong(KEY_HISTORIC_SWEEP_COMPLETED_AT, timestamp).apply()
+    }
+
     fun clearSession() {
         prefs.edit()
             .remove(KEY_USER_ID)
@@ -759,6 +779,9 @@ class AppContainer(context: Context) {
             .remove(KEY_SYNC_CURSOR)
             .remove(KEY_DELETIONS_SYNCED_AT)
             .remove(KEY_HISTORY_SWEPT_AT)
+            .remove(KEY_ENVELOPE_REPAIR_IDS)
+            .remove(KEY_HISTORIC_SWEEP_CURSOR)
+            .remove(KEY_HISTORIC_SWEEP_COMPLETED_AT)
             .remove(KEY_KNOWN_LINKED_DEVICES)
             .remove(ApiClient.KEY_IS_PRIMARY_DEVICE)
             .remove(KEY_PRESENCE_VISIBLE)
@@ -842,6 +865,9 @@ class AppContainer(context: Context) {
         private const val KEY_SYNC_CURSOR = "sync_cursor_server_id"
         private const val KEY_HISTORY_SWEPT_AT = "history_swept_at"
         private const val KEY_HISTORY_BACKFILL_PREFIX = "history_backfill_"
+        private const val KEY_ENVELOPE_REPAIR_IDS = "envelope_repair_ids"
+        private const val KEY_HISTORIC_SWEEP_CURSOR = "historic_sweep_cursor"
+        private const val KEY_HISTORIC_SWEEP_COMPLETED_AT = "historic_sweep_completed_at"
         private const val KEY_KNOWN_LINKED_DEVICES = "known_linked_devices"
     }
 }

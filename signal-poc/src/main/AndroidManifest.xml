@@ -51,14 +51,16 @@
 
     <application
         android:name=".NanuChatApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:label="${appLabel}"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:usesCleartextTraffic="true"
         android:requestLegacyExternalStorage="true"
         android:theme="@style/Theme.NanuChat"
-        tools:targetApi="28">
+        tools:targetApi="31">
 
         <!-- FCM Service for background push notifications -->
         <service
@@ -143,16 +145,13 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- Inline reply from rich notifications. Exported so FCM can deliver the
-             broadcast when the user taps the reply action. -->
+        <!-- Inline reply from rich notifications. Reached only through the
+             explicit-component PendingIntent built by MessageNotifier, so it is
+             not exported and has no implicit intent filter. -->
         <receiver
             android:name=".fcm.NotificationReplyReceiver"
-            android:exported="true"
-            android:enabled="true">
-            <intent-filter>
-                <action android:name="com.nanu.chat.signalpoc.NOTIFICATION_REPLY" />
-            </intent-filter>
-        </receiver>
+            android:exported="false"
+            android:enabled="true" />
 
         <!-- Rollback path: the previous activity-based screens. -->
         <activity

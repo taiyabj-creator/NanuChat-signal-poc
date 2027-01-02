@@ -40,7 +40,8 @@ class NotificationReplyReceiver : BroadcastReceiver() {
             return
         }
 
-        Log.d(TAG, "inline reply received for peer $peerId: $replyText")
+        // Never log the reply text: it is message plaintext.
+        Log.d(TAG, "inline reply received for peer $peerId")
 
         // Cancel the notification so the user doesn't see the same message twice.
         dismissNotification(context, peerId)

@@ -58,6 +58,17 @@ class SignalProtocolStoreImpl(
     // IdentityKeyStore
     // ---------------------------------------------------------------------
 
+    private val identities = TrustedIdentityRegistry(
+        object : TrustedIdentityTable {
+            override fun find(name: String, deviceId: Int): TrustedIdentityEntity? =
+                database.trustedIdentityDao().find(name, deviceId)
+
+            override fun upsert(entity: TrustedIdentityEntity) {
+                database.trustedIdentityDao().upsert(entity)
+            }
+        }
+    )
+
     override fun getIdentityKeyPair(): IdentityKeyPair {
         val entity = database.localIdentityDao().load()
             ?: throw IllegalStateException("Signal store not initialized: local identity missing")
@@ -74,20 +85,11 @@ class SignalProtocolStoreImpl(
         address: SignalProtocolAddress,
         identityKey: IdentityKey
     ): IdentityKeyStore.IdentityChange {
-        val serialized = identityKey.serialize()
-        val existing = database.trustedIdentityDao().find(address.name, address.deviceId)
-        database.trustedIdentityDao().upsert(
-            TrustedIdentityEntity(
-                name = address.name,
-                deviceId = address.deviceId,
-                identityKey = serialized,
-                firstSeenAt = existing?.firstSeenAt ?: System.currentTimeMillis()
-            )
-        )
-        return if (existing == null || existing.identityKey.contentEquals(serialized)) {
-            IdentityKeyStore.IdentityChange.NEW_OR_UNCHANGED
-        } else {
-            IdentityKeyStore.IdentityChange.REPLACED_EXISTING
+        return when (identities.save(address.name, address.deviceId, identityKey.serialize())) {
+            IdentityPinResult.NEW, IdentityPinResult.UNCHANGED ->
+                IdentityKeyStore.IdentityChange.NEW_OR_UNCHANGED
+            IdentityPinResult.REPLACED ->
+                IdentityKeyStore.IdentityChange.REPLACED_EXISTING
         }
     }
 
@@ -96,17 +98,20 @@ class SignalProtocolStoreImpl(
         identityKey: IdentityKey,
         direction: IdentityKeyStore.Direction
     ): Boolean {
-        // TOFU with automatic acceptance of a changed identity.
-        //
-        // Reinstalling the app generates a new identity key, and the server
-        // then advertises it for the account. Rejecting the new key here would
-        // make every message from the freshly installed contact permanently
-        // undecryptable. This app has no safety-number verification screen, and
-        // messages still arrive over an authenticated, encrypted transport, so
-        // the new key is accepted and persisted by saveIdentity(). Callers that
-        // care can compare identities via SignalManager.identityMatches().
-        return true
+        // Strict TOFU: an unseen address is trusted, a pinned key must match
+        // byte-for-byte. A changed key is only accepted through
+        // [replaceIdentity] after SignalManager reconciles the authenticated
+        // server directory and drops the stale session (peer reinstall/re-link).
+        return identities.isTrusted(address.name, address.deviceId, identityKey.serialize())
     }
+
+    /**
+     * Explicitly pins a changed identity key for [address]. Callers must drop
+     * the old session for the address so the next exchange negotiates a fresh
+     * PreKey session without ever encrypting against the old key.
+     */
+    fun replaceIdentity(address: SignalProtocolAddress, identityKey: IdentityKey): Boolean =
+        identities.replace(address.name, address.deviceId, identityKey.serialize())
 
     override fun getIdentity(address: SignalProtocolAddress): IdentityKey? =
         database.trustedIdentityDao().find(address.name, address.deviceId)

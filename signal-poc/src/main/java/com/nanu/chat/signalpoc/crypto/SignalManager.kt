@@ -7,6 +7,8 @@ import com.nanu.chat.signalpoc.net.ApiClient
 import com.nanu.chat.signalpoc.net.B64
 import com.nanu.chat.signalpoc.net.BundleDto
 import com.nanu.chat.signalpoc.net.OutgoingEnvelope
+import com.nanu.chat.signalpoc.store.IdentityMatch
+import com.nanu.chat.signalpoc.store.IdentityMatchPolicy
 import com.nanu.chat.signalpoc.store.KeystorePassphraseProvider
 import com.nanu.chat.signalpoc.store.SignalProtocolDatabaseFactory
 import com.nanu.chat.signalpoc.store.SignalProtocolStoreImpl
@@ -16,6 +18,7 @@ import org.signal.libsignal.protocol.IdentityKeyPair
 import org.signal.libsignal.protocol.SessionBuilder
 import org.signal.libsignal.protocol.SessionCipher
 import org.signal.libsignal.protocol.SignalProtocolAddress
+import org.signal.libsignal.protocol.UntrustedIdentityException
 import org.signal.libsignal.protocol.ecc.ECKeyPair
 import org.signal.libsignal.protocol.ecc.ECPublicKey
 import org.signal.libsignal.protocol.kem.KEMKeyPair
@@ -67,13 +70,26 @@ class SignalManager(context: Context) {
     /** Legacy single-device encrypt (used by the rollback ChatActivity path). */
     fun encrypt(peerId: Long, text: String, api: ApiClient): ByteArray = synchronized(lock) {
         val address = addressFor(peerId, DEVICE_ID)
-        if (!store.containsSession(address)) {
+        try {
+            if (!store.containsSession(address)) {
+                val bundle = api.getBundle(peerId)
+                SessionBuilder(store, address).process(bundle.toPreKeyBundle(bundle.deviceId))
+            }
+            SessionCipher(store, address)
+                .encrypt(text.toByteArray(Charsets.UTF_8))
+                .serialize()
+        } catch (e: Exception) {
+            Log.w(TAG, "legacy encrypt failed for peer $peerId; rebuilding session", e)
+            if (e is UntrustedIdentityException) {
+                reconcileFromServerLocked(peerId, "", DEVICE_ID, api)
+            }
+            runCatching { store.deleteSession(address) }
             val bundle = api.getBundle(peerId)
             SessionBuilder(store, address).process(bundle.toPreKeyBundle(bundle.deviceId))
+            SessionCipher(store, address)
+                .encrypt(text.toByteArray(Charsets.UTF_8))
+                .serialize()
         }
-        SessionCipher(store, address)
-            .encrypt(text.toByteArray(Charsets.UTF_8))
-            .serialize()
     }
 
     /**
@@ -172,15 +188,21 @@ class SignalManager(context: Context) {
         api: ApiClient
     ): ByteArray {
         val address = addressFor(userId, signalDeviceId)
-        if (!store.containsSession(address)) {
-            bootstrapSession(userId, deviceIdString, signalDeviceId, api)
-        }
         return try {
+            if (!store.containsSession(address)) {
+                bootstrapSession(userId, deviceIdString, signalDeviceId, api)
+            }
             SessionCipher(store, address).encrypt(text.toByteArray(Charsets.UTF_8)).serialize()
         } catch (e: Exception) {
             // A stale session after the peer reinstalled cannot encrypt to the
-            // new installation; rebuild once and retry.
+            // new installation; rebuild once and retry. A pinned identity
+            // mismatch (including one thrown while processing a PreKey bundle)
+            // is first reconciled against the authenticated server directory so
+            // a legitimate reinstall can proceed.
             Log.w(TAG, "encrypt failed for user $userId device $signalDeviceId; rebuilding session", e)
+            if (e is UntrustedIdentityException) {
+                reconcileFromServerLocked(userId, deviceIdString, signalDeviceId, api)
+            }
             runCatching { store.deleteSession(address) }
             bootstrapSession(userId, deviceIdString, signalDeviceId, api)
             SessionCipher(store, address).encrypt(text.toByteArray(Charsets.UTF_8)).serialize()
@@ -238,7 +260,10 @@ class SignalManager(context: Context) {
                     "(prekey: ${preKeyFailure?.javaClass?.simpleName}: ${preKeyFailure?.message}; " +
                     "signal: ${e.javaClass.simpleName}: ${e.message})"
             )
-            throw e
+            // Preserve an identity rejection from the PreKey attempt instead of
+            // masking it with the fallback parser's "invalid message" error, so
+            // the caller can explicitly reconcile the changed peer identity.
+            throw if (preKeyFailure is UntrustedIdentityException) preKeyFailure else e
         }
     }
 
@@ -254,10 +279,58 @@ class SignalManager(context: Context) {
         deviceId: Int,
         serverIdentityKeyB64: String
     ): Boolean = synchronized(lock) {
-        val stored = store.getIdentity(addressFor(peerId, deviceId)) ?: return true
-        val server = runCatching { IdentityKey(B64.decode(serverIdentityKeyB64)) }.getOrNull()
-            ?: return true
-        stored.serialize().contentEquals(server.serialize())
+        val stored = store.getIdentity(addressFor(peerId, deviceId))
+        val server = parseIdentityKey(serverIdentityKeyB64)
+        when (IdentityMatchPolicy.evaluate(stored?.serialize(), server?.serialize())) {
+            IdentityMatch.FIRST_SEEN, IdentityMatch.MATCH -> true
+            IdentityMatch.MISMATCH, IdentityMatch.INVALID_SERVER_KEY -> false
+        }
+    }
+
+    /**
+     * Reconciles a server-advertised identity with the locally pinned key.
+     *
+     * A legitimate peer reinstall or sibling re-link changes the identity key.
+     * The authenticated server directory is the authority for that change, so
+     * an already-pinned mismatching key is explicitly replaced and the stale
+     * session dropped. Returns true only when the pin actually changed; a
+     * malformed key or unchanged identity is a no-op, preventing reset loops.
+     */
+    fun reconcilePeerIdentity(
+        peerId: Long,
+        deviceId: Int,
+        serverIdentityKeyB64: String
+    ): Boolean = synchronized(lock) {
+        val address = addressFor(peerId, deviceId)
+        val stored = store.getIdentity(address)
+        val server = parseIdentityKey(serverIdentityKeyB64)
+        if (IdentityMatchPolicy.evaluate(stored?.serialize(), server?.serialize()) != IdentityMatch.MISMATCH) {
+            return false
+        }
+        val changed = store.replaceIdentity(address, server!!)
+        if (changed) {
+            runCatching { store.deleteSession(address) }
+        }
+        changed
+    }
+
+    private fun parseIdentityKey(b64: String): IdentityKey? =
+        runCatching { IdentityKey(B64.decode(b64)) }.getOrNull()
+
+    private fun reconcileFromServerLocked(
+        userId: Long,
+        deviceIdString: String,
+        signalDeviceId: Int,
+        api: ApiClient
+    ) {
+        val identities = runCatching { api.fetchIdentities(userId) }.getOrNull() ?: return
+        val match = identities.firstOrNull { identity ->
+            identity.signalDeviceId == signalDeviceId &&
+                (deviceIdString.isBlank() || identity.deviceId == deviceIdString)
+        } ?: identities.firstOrNull { identity ->
+            deviceIdString.isNotBlank() && identity.deviceId == deviceIdString
+        } ?: return
+        reconcilePeerIdentity(userId, signalDeviceId, match.identityKey)
     }
 
     /**
